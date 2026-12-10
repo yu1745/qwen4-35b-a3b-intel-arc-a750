@@ -26,6 +26,11 @@ struct ForwardCapture {
     const float * mtp_prev = nullptr;
     float * mtp_res = nullptr;
     bool mtp_res_filled = false;
+    QsaLayerState * mtp_qsa = nullptr;
+    int32_t mtp_pos = 0;
+    bool mtp_qsa_filled = false;
+    // Optional per-token vision embedding overrides [n_tokens]; nullptr entry uses text token_embd.
+    const float * const * emb_overrides = nullptr;
     float * first_logits = nullptr; // [VOCAB_SIZE], first row of a two-token verification
     // Greedy decoding only needs the five best tokens. With the decode command graph the GPU
     // computes them: the engine fills `topk` and sets `topk_filled`, and `out_logits` is not

@@ -34,11 +34,19 @@ inline constexpr int QSA_SPARSE_SPLITS = QSA_SPLITS_MAX;
 inline constexpr int QSA_SEL_MAX = IDX_TOP_K + IDX_KPOOL;
 
 inline constexpr int QSA_HCACHE_WAYS = 8;
+// Per-32-element INT8 KV head format: 256 int8 values + 8 fp16 scales = 272 bytes/head (16B aligned).
+inline constexpr size_t QSA_I8_HEAD_BYTES = HEAD_DIM + (HEAD_DIM / 32) * sizeof(uint16_t); // 272
+inline constexpr size_t QSA_I8_ROW_BYTES  = N_KV_HEADS * QSA_I8_HEAD_BYTES;                // 544
+inline constexpr size_t QSA_V4_HEAD_BYTES = (HEAD_DIM / 2) + (HEAD_DIM / 32) * sizeof(uint16_t); // 144
+inline constexpr size_t QSA_V4_ROW_BYTES  = N_KV_HEADS * QSA_V4_HEAD_BYTES;                      // 288
+static_assert(QSA_I8_HEAD_BYTES == 272 && QSA_I8_ROW_BYTES == 544);
+static_assert(QSA_V4_HEAD_BYTES == 144 && QSA_V4_ROW_BYTES == 288);
 
 // Hybrid KV row source for sparse decode/verify attention up to 256K:
 //   - current step token(s): read directly from VRAM cur_k{0,1}/cur_v{0,1} (no USM-host write!)
-//   - pos < stage_rows:      read from fast VRAM stage (d_qsa_k_stage / d_qsa_v_stage)
-//   - pos >= stage_rows:     read from lazy-allocated 4 MiB pinned USM-host pages via k_pages/v_pages
+//   - pos < stage_rows:      read from fast VRAM stage (d_qsa_k_stage / d_qsa_v_stage, FP16)
+//   - pos >= stage_rows:     read from VRAM grow pages (< *vram_rows_dev) or pinned host pages
+//                            via k_pages/v_pages (INT8 Q8_0 when i8_pages=true, else FP16)
 struct QsaKvSource {
     const uint16_t * k_stage = nullptr;
     const uint16_t * v_stage = nullptr;
@@ -52,12 +60,83 @@ struct QsaKvSource {
     const uint16_t * cur_k1 = nullptr;
     const uint16_t * cur_v1 = nullptr;
     // Optional VRAM copy of recently selected host-page blocks (launch_qsa_host_cache_fill):
-    // 4-way set associative, block b lives in set b & (cache_blocks / 4 - 1), and way w of
-    // that set holds it when cache_tags[set * 4 + w] == b.
     const uint16_t * cache_k = nullptr;
     const uint16_t * cache_v = nullptr;
     const int32_t * cache_tags = nullptr;
     int32_t cache_blocks = 0;
+    bool i8_pages = false;
+    bool v4_pages = false;
+    const int32_t * vram_rows_dev = nullptr; // device int: rows resident in VRAM (stage + grow pages)
+
+    static inline sycl::uint4 dequant_i8_u4(const uint8_t * head_ptr, int d8) {
+        const int8_t * q = reinterpret_cast<const int8_t *>(head_ptr) + d8 * 8;
+        const uint16_t * sc_ptr = reinterpret_cast<const uint16_t *>(head_ptr + HEAD_DIM);
+        const float sc = static_cast<float>(sycl::bit_cast<sycl::half>(sc_ptr[d8 >> 2]));
+        auto pack2 = [sc](int8_t a, int8_t b) -> uint32_t {
+            const uint16_t h0 = sycl::bit_cast<uint16_t>(sycl::half(static_cast<float>(a) * sc));
+            const uint16_t h1 = sycl::bit_cast<uint16_t>(sycl::half(static_cast<float>(b) * sc));
+            return static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
+        };
+        return sycl::uint4(
+            pack2(q[0], q[1]),
+            pack2(q[2], q[3]),
+            pack2(q[4], q[5]),
+            pack2(q[6], q[7]));
+    }
+
+    static inline sycl::uint4 dequant_v4_u4(const uint8_t * head_ptr, int d8) {
+        const uint8_t * q = head_ptr + d8 * 4;
+        const uint16_t * sc_ptr = reinterpret_cast<const uint16_t *>(head_ptr + (HEAD_DIM / 2));
+        const float sc = static_cast<float>(sycl::bit_cast<sycl::half>(sc_ptr[d8 >> 2]));
+        auto pack_byte = [sc](uint8_t byte) -> uint32_t {
+            const int a = static_cast<int>(byte & 0x0Fu) - 8;
+            const int b = static_cast<int>((byte >> 4) & 0x0Fu) - 8;
+            const uint16_t h0 = sycl::bit_cast<uint16_t>(sycl::half(static_cast<float>(a) * sc));
+            const uint16_t h1 = sycl::bit_cast<uint16_t>(sycl::half(static_cast<float>(b) * sc));
+            return static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
+        };
+        return sycl::uint4(
+            pack_byte(q[0]),
+            pack_byte(q[1]),
+            pack_byte(q[2]),
+            pack_byte(q[3]));
+    }
+
+    inline void load_kv_u4(int32_t p, int32_t kvh, int32_t cp0, int32_t cp1, int d8,
+                           sycl::uint4 & k_out, sycl::uint4 & v_out) const {
+        if (!i8_pages || p == cp0 || p == cp1 || p < stage_rows) {
+            const uint16_t * kp = nullptr;
+            const uint16_t * vp = nullptr;
+            kv_rows(p, kvh, cp0, cp1, kp, vp);
+            k_out = reinterpret_cast<const sycl::uint4 *>(kp)[d8];
+            v_out = reinterpret_cast<const sycl::uint4 *>(vp)[d8];
+            return;
+        }
+        const int32_t vr = vram_rows_dev ? *vram_rows_dev : stage_rows;
+        const uint8_t * kp_i8 = nullptr;
+        const uint8_t * vp_i8 = nullptr;
+        const size_t v_row_b  = v4_pages ? QSA_V4_ROW_BYTES  : QSA_I8_ROW_BYTES;
+        const size_t v_head_b = v4_pages ? QSA_V4_HEAD_BYTES : QSA_I8_HEAD_BYTES;
+        if (p >= vr && cache_blocks > 0) {
+            const int32_t b = p / IDX_KPOOL;
+            const int32_t set = b & (cache_blocks / QSA_HCACHE_WAYS - 1);
+            const int32_t way = find_cached_way(set, b);
+            if (way >= 0) {
+                const int32_t slot = set * QSA_HCACHE_WAYS + way;
+                const size_t row_idx = static_cast<size_t>(slot) * IDX_KPOOL + p % IDX_KPOOL;
+                kp_i8 = reinterpret_cast<const uint8_t *>(cache_k) + row_idx * QSA_I8_ROW_BYTES + static_cast<size_t>(kvh) * QSA_I8_HEAD_BYTES;
+                vp_i8 = reinterpret_cast<const uint8_t *>(cache_v) + row_idx * v_row_b + static_cast<size_t>(kvh) * v_head_b;
+            }
+        }
+        if (!kp_i8) {
+            const int32_t pg = p / KV_PAGE_TOKENS;
+            const size_t row_idx = static_cast<size_t>(p % KV_PAGE_TOKENS);
+            kp_i8 = reinterpret_cast<const uint8_t *>(k_pages[pg]) + row_idx * QSA_I8_ROW_BYTES + static_cast<size_t>(kvh) * QSA_I8_HEAD_BYTES;
+            vp_i8 = reinterpret_cast<const uint8_t *>(v_pages[pg]) + row_idx * v_row_b + static_cast<size_t>(kvh) * v_head_b;
+        }
+        k_out = dequant_i8_u4(kp_i8, d8);
+        v_out = v4_pages ? dequant_v4_u4(vp_i8, d8) : dequant_i8_u4(vp_i8, d8);
+    }
 
     inline int32_t find_cached_way(int32_t set, int32_t b) const {
         const sycl::int4 * tags4 = reinterpret_cast<const sycl::int4 *>(cache_tags) + static_cast<size_t>(set) * 2;
@@ -980,11 +1059,10 @@ inline void launch_qsa_attn_sel_v3(
                         const int r = r4 + k_row;
                         if (r < cnt) {
                             const int32_t p = sp_tok[j0 + r];
-                            const uint16_t * kp = nullptr;
-                            const uint16_t * vp = nullptr;
-                            kv.kv_rows(p, kvh, cp0, cp1, kp, vp);
-                            kt[r * ROW_U4 + d8] = reinterpret_cast<const sycl::uint4 *>(kp)[d8];
-                            vt[r * ROW_U4 + d8] = reinterpret_cast<const sycl::uint4 *>(vp)[d8];
+                            sycl::uint4 ku, vu;
+                            kv.load_kv_u4(p, kvh, cp0, cp1, d8, ku, vu);
+                            kt[r * ROW_U4 + d8] = ku;
+                            vt[r * ROW_U4 + d8] = vu;
                         }
                     }
                     sycl::group_barrier(item.get_group());
@@ -1194,7 +1272,6 @@ inline void launch_qsa_host_cache_fill(
     constexpr int WAYS = QSA_HCACHE_WAYS;
     constexpr int WANT = 2 * QSA_HCACHE_WAYS;     // wanted blocks remembered per set
     constexpr int N_ENT = NT * IDX_TOP_BLOCKS;
-    constexpr int BLOCK_U4 = IDX_KPOOL * N_KV_HEADS * HEAD_DIM / 8; // 256 uint4 for K (or V) of one block
     const int32_t n_sets = kv.cache_blocks / WAYS;
     if (n_sets <= 0) return;
     const int32_t fill_wgs = std::min<int32_t>(n_sets, MAX_FILL_WGS);
@@ -1210,8 +1287,9 @@ inline void launch_qsa_host_cache_fill(
             sycl::nd_range<1>(static_cast<size_t>(fill_wgs) * FILL_WG, FILL_WG),
             [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
                 const int32_t pos0 = pos_dev[0];
-                // All committed blocks are still in VRAM stage: skip SLM setup, barriers, and block scans.
-                if (pos0 < kv.stage_rows + IDX_KPOOL) return;
+                // All committed blocks are still in VRAM (stage + grow pages): skip SLM setup, barriers, and block scans.
+                const int32_t vrows = kv.vram_rows_dev ? *kv.vram_rows_dev : kv.stage_rows;
+                if (pos0 < vrows + IDX_KPOOL) return;
                 auto grp = item.get_group();
                 const int wg  = static_cast<int>(item.get_group(0));
                 const int tid = static_cast<int>(item.get_local_id(0));
@@ -1227,7 +1305,8 @@ inline void launch_qsa_host_cache_fill(
                     if ((pos_dev[t] + 1) / IDX_KPOOL <= IDX_TOP_BLOCKS) continue; // dense: no list
                     const int32_t b = sel_blocks[i];
                     const int32_t first = b * IDX_KPOOL;
-                    if (first < kv.stage_rows || first + IDX_KPOOL > pos0) continue;
+                    const int32_t vr = kv.vram_rows_dev ? *kv.vram_rows_dev : kv.stage_rows;
+                    if (first < vr || first + IDX_KPOOL > pos0) continue;
                     const int32_t set = b & set_mask;
                     if ((set & wg_mask) != wg) continue;
                     const int32_t ls = set / fill_wgs;
@@ -1276,18 +1355,159 @@ inline void launch_qsa_host_cache_fill(
                 sycl::group_barrier(grp);
                 const int32_t n_jobs = jobs[2 * local_sets * WAYS];
                 if (n_jobs == 0) return;
-                for (int32_t j = tid; j < n_jobs * 2 * BLOCK_U4; j += FILL_WG) {
-                    const int32_t e = j / (2 * BLOCK_U4);
-                    const int32_t r = j % (2 * BLOCK_U4);
-                    const bool is_v = r >= BLOCK_U4;
-                    const int32_t u = is_v ? r - BLOCK_U4 : r;
+                const size_t k_row_bytes = kv.i8_pages ? QSA_I8_ROW_BYTES : (static_cast<size_t>(N_KV_HEADS) * HEAD_DIM * sizeof(uint16_t));
+                const size_t v_row_bytes = (kv.i8_pages && kv.v4_pages) ? QSA_V4_ROW_BYTES : k_row_bytes;
+                const int32_t k_u4 = static_cast<int32_t>(IDX_KPOOL * k_row_bytes / sizeof(sycl::uint4));
+                const int32_t v_u4 = static_cast<int32_t>(IDX_KPOOL * v_row_bytes / sizeof(sycl::uint4));
+                const int32_t tot_u4 = k_u4 + v_u4;
+                for (int32_t j = tid; j < n_jobs * tot_u4; j += FILL_WG) {
+                    const int32_t e = j / tot_u4;
+                    const int32_t r = j % tot_u4;
+                    const bool is_v = r >= k_u4;
+                    const int32_t u = is_v ? (r - k_u4) : r;
+                    const size_t rb = is_v ? v_row_bytes : k_row_bytes;
                     const int32_t slot = jobs[2 * e];
                     const int32_t first = jobs[2 * e + 1] * IDX_KPOOL;
-                    const uint16_t * page = (is_v ? kv.v_pages : kv.k_pages)[first / KV_PAGE_TOKENS];
+                    const uint8_t * page = reinterpret_cast<const uint8_t *>((is_v ? kv.v_pages : kv.k_pages)[first / KV_PAGE_TOKENS]);
                     const sycl::uint4 * src = reinterpret_cast<const sycl::uint4 *>(
-                        page + static_cast<size_t>(first % KV_PAGE_TOKENS) * N_KV_HEADS * HEAD_DIM);
+                        page + static_cast<size_t>(first % KV_PAGE_TOKENS) * rb);
                     sycl::uint4 * dst = reinterpret_cast<sycl::uint4 *>(
-                        (is_v ? cache_v : cache_k) + static_cast<size_t>(slot) * IDX_KPOOL * N_KV_HEADS * HEAD_DIM);
+                        reinterpret_cast<uint8_t *>(is_v ? cache_v : cache_k) + static_cast<size_t>(slot) * IDX_KPOOL * rb);
+                    dst[u] = src[u];
+                }
+                sycl::group_barrier(grp);
+                for (int32_t e = tid; e < n_jobs; e += FILL_WG) cache_tags[jobs[2 * e]] = jobs[2 * e + 1];
+            });
+    });
+}
+
+
+// Prefill sibling of launch_qsa_host_cache_fill: samples up to 4 evenly-spaced tokens in a
+// prefill idx_score_chunk (cnt <= 128) and pulls their selected host-page KV blocks into the
+// already-allocated VRAM hcache ONCE over PCIe before all cnt tokens run launch_qsa_attn_sel_v3.
+// Eliminates redundant PCIe reads across consecutive prefill tokens beyond the VRAM KV window
+// and leaves hcache prewarmed for the first decode step. Bit-exact with direct host-page reads.
+inline void launch_qsa_host_cache_fill_pf(
+        sycl::queue & q,
+        const int32_t * sel_blocks, // [cnt][IDX_TOP_BLOCKS]
+        int32_t cnt,
+        int32_t pos_base,
+        QsaKvSource kv,
+        uint16_t * cache_k,
+        uint16_t * cache_v,
+        int32_t * cache_tags) {
+    if (cnt <= 0) return;
+    constexpr int MAX_FILL_WGS = 64;
+    constexpr int FILL_WG = 128;
+    constexpr int WAYS = QSA_HCACHE_WAYS;
+    constexpr int WANT = 2 * QSA_HCACHE_WAYS;
+    const int32_t n_sets = kv.cache_blocks / WAYS;
+    if (n_sets <= 0) return;
+    static const int32_t samp_cfg = [] {
+        const char * v = std::getenv("QWEN4_PF_HC_SAMP");
+        const int x = v ? std::atoi(v) : 4;
+        return std::clamp(x, 1, 32);
+    }();
+    const int32_t n_samp = std::min<int32_t>(cnt, samp_cfg);
+    const int32_t n_ent  = n_samp * IDX_TOP_BLOCKS;
+    const int32_t fill_wgs = std::min<int32_t>(n_sets, MAX_FILL_WGS);
+    const int32_t wg_mask = fill_wgs - 1;
+    const int32_t local_sets = (n_sets + fill_wgs - 1) / fill_wgs;
+    using LocalInt = sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                      sycl::access::address_space::local_space>;
+    q.submit([&](sycl::handler & h) {
+        sycl::local_accessor<int32_t, 1> slm_cnt(sycl::range<1>(local_sets), h);
+        sycl::local_accessor<int32_t, 1> slm_want(sycl::range<1>(local_sets * WANT), h);
+        sycl::local_accessor<int32_t, 1> slm_jobs(sycl::range<1>(2 * local_sets * WAYS + 1), h);
+        h.parallel_for(
+            sycl::nd_range<1>(static_cast<size_t>(fill_wgs) * FILL_WG, FILL_WG),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+                const int32_t pos_hi = pos_base + cnt - 1;
+                const int32_t vrows = kv.vram_rows_dev ? *kv.vram_rows_dev : kv.stage_rows;
+                if (pos_hi < vrows + IDX_KPOOL) return;
+                auto grp = item.get_group();
+                const int wg  = static_cast<int>(item.get_group(0));
+                const int tid = static_cast<int>(item.get_local_id(0));
+                int32_t * cnt_s = slm_cnt.template get_multi_ptr<sycl::access::decorated::no>().get();
+                int32_t * want  = slm_want.template get_multi_ptr<sycl::access::decorated::no>().get();
+                int32_t * jobs  = slm_jobs.template get_multi_ptr<sycl::access::decorated::no>().get();
+                const int32_t set_mask = n_sets - 1;
+                for (int i = tid; i < local_sets; i += FILL_WG) cnt_s[i] = 0;
+                if (tid == 0) jobs[2 * local_sets * WAYS] = 0;
+                sycl::group_barrier(grp);
+                for (int i = tid; i < n_ent; i += FILL_WG) {
+                    const int s_idx = i / IDX_TOP_BLOCKS;
+                    const int k_idx = i % IDX_TOP_BLOCKS;
+                    const int32_t t = (n_samp <= 1) ? 0 : (s_idx * (cnt - 1)) / (n_samp - 1);
+                    const int32_t pos_t = pos_base + t;
+                    if ((pos_t + 1) / IDX_KPOOL <= IDX_TOP_BLOCKS) continue;
+                    const int32_t b = sel_blocks[static_cast<size_t>(t) * IDX_TOP_BLOCKS + k_idx];
+                    const int32_t first = b * IDX_KPOOL;
+                    if (first < vrows || first + IDX_KPOOL > pos_t) continue;
+                    const int32_t set = b & set_mask;
+                    if ((set & wg_mask) != wg) continue;
+                    const int32_t ls = set / fill_wgs;
+                    const int32_t k = LocalInt(cnt_s[ls]).fetch_add(1);
+                    if (k < WANT) want[ls * WANT + k] = b;
+                }
+                sycl::group_barrier(grp);
+                for (int32_t ls = tid; ls < local_sets; ls += FILL_WG) {
+                    const int32_t set = ls * fill_wgs + wg;
+                    if (set >= n_sets) continue;
+                    const int32_t n = sycl::min(cnt_s[ls], WANT);
+                    if (n == 0) continue;
+                    int32_t tag[WAYS], age[WAYS];
+                    bool keep[WAYS];
+                    int32_t * ages = cache_tags + n_sets * WAYS;
+                    for (int w = 0; w < WAYS; ++w) {
+                        tag[w] = cache_tags[set * WAYS + w];
+                        age[w] = ages[set * WAYS + w];
+                        keep[w] = false;
+                        for (int k = 0; k < n; ++k) keep[w] = keep[w] || want[ls * WANT + k] == tag[w];
+                        if (keep[w]) ages[set * WAYS + w] = pos_hi;
+                    }
+                    for (int k = 0; k < n; ++k) {
+                        const int32_t b = want[ls * WANT + k];
+                        bool present = false;
+                        for (int w = 0; w < WAYS; ++w) present = present || tag[w] == b;
+                        if (present) continue;
+                        int fw = -1;
+                        for (int w = 0; w < WAYS; ++w) {
+                            if (keep[w]) continue;
+                            if (fw < 0 || (tag[w] < 0) > (tag[fw] < 0) ||
+                                ((tag[w] < 0) == (tag[fw] < 0) && age[w] < age[fw])) fw = w;
+                        }
+                        if (fw < 0) break;
+                        keep[fw] = true;
+                        tag[fw] = b;
+                        ages[set * WAYS + fw] = pos_hi;
+                        const int32_t j = LocalInt(jobs[2 * local_sets * WAYS]).fetch_add(1);
+                        jobs[2 * j] = set * WAYS + fw;
+                        jobs[2 * j + 1] = b;
+                        cache_tags[set * WAYS + fw] = -1;
+                    }
+                }
+                sycl::group_barrier(grp);
+                const int32_t n_jobs = jobs[2 * local_sets * WAYS];
+                if (n_jobs == 0) return;
+                const size_t k_row_bytes = kv.i8_pages ? QSA_I8_ROW_BYTES : (static_cast<size_t>(N_KV_HEADS) * HEAD_DIM * sizeof(uint16_t));
+                const size_t v_row_bytes = (kv.i8_pages && kv.v4_pages) ? QSA_V4_ROW_BYTES : k_row_bytes;
+                const int32_t k_u4 = static_cast<int32_t>(IDX_KPOOL * k_row_bytes / sizeof(sycl::uint4));
+                const int32_t v_u4 = static_cast<int32_t>(IDX_KPOOL * v_row_bytes / sizeof(sycl::uint4));
+                const int32_t tot_u4 = k_u4 + v_u4;
+                for (int32_t j = tid; j < n_jobs * tot_u4; j += FILL_WG) {
+                    const int32_t e = j / tot_u4;
+                    const int32_t r = j % tot_u4;
+                    const bool is_v = r >= k_u4;
+                    const int32_t u = is_v ? (r - k_u4) : r;
+                    const size_t rb = is_v ? v_row_bytes : k_row_bytes;
+                    const int32_t slot = jobs[2 * e];
+                    const int32_t first = jobs[2 * e + 1] * IDX_KPOOL;
+                    const uint8_t * page = reinterpret_cast<const uint8_t *>((is_v ? kv.v_pages : kv.k_pages)[first / KV_PAGE_TOKENS]);
+                    const sycl::uint4 * src = reinterpret_cast<const sycl::uint4 *>(
+                        page + static_cast<size_t>(first % KV_PAGE_TOKENS) * rb);
+                    sycl::uint4 * dst = reinterpret_cast<sycl::uint4 *>(
+                        reinterpret_cast<uint8_t *>(is_v ? cache_v : cache_k) + static_cast<size_t>(slot) * IDX_KPOOL * rb);
                     dst[u] = src[u];
                 }
                 sycl::group_barrier(grp);

@@ -536,6 +536,9 @@ bool load_qwen4_gguf(const std::string & shard1_path, Qwen4Weights & out, std::s
             }
             MmapShard sk;
             if (!mmap_file(sp, sk, err)) return false;
+            // Shard >= 1 holds PLE per_layer_token_embd (random 10KB row reads per token).
+            // Disable kernel sequential readahead so PLE doesn't bloat to >2.5GB and evict Shard 1 MoE weights.
+            ::madvise(sk.addr, sk.size, MADV_RANDOM);
             out.shards.push_back(sk);
             uint32_t sno = 0, scnt = 0;
             if (!parse_shard(out.shards.back(), false, out, sno, scnt, err)) return false;

@@ -5,94 +5,453 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Qwen4 推理监控</title>
 <style>
-:root{color-scheme:dark;--bg:#10151d;--panel:#19222f;--line:#344155;--muted:#aebcce;--text:#f2f6fb;--teal:#5ce0bc;--blue:#8eb9ff;--amber:#f6bf72}
+:root{color-scheme:light;--bg:#ffffff;--panel:#f4f7fa;--panel2:#eaf0f6;--line:#d5dee9;--muted:#5b6b7e;--text:#15202b;--teal:#0b8f72;--blue:#2b63c4;--amber:#b87614;--red:#c93b3b;--teal-bg:rgba(11,143,114,.12);--amber-bg:rgba(184,118,20,.12);--red-bg:rgba(201,59,59,.12)}
+:root[data-theme="dark"]{color-scheme:dark;--bg:#10151d;--panel:#19222f;--panel2:#202c3d;--line:#344155;--muted:#aebcce;--text:#f2f6fb;--teal:#5ce0bc;--blue:#8eb9ff;--amber:#f6bf72;--red:#f87171;--teal-bg:rgba(92,224,188,.14);--amber-bg:rgba(246,191,114,.14);--red-bg:rgba(248,113,113,.14)}
+@media(prefers-color-scheme:dark){:root:not([data-theme="light"]){color-scheme:dark;--bg:#10151d;--panel:#19222f;--panel2:#202c3d;--line:#344155;--muted:#aebcce;--text:#f2f6fb;--teal:#5ce0bc;--blue:#8eb9ff;--amber:#f6bf72;--red:#f87171;--teal-bg:rgba(92,224,188,.14);--amber-bg:rgba(246,191,114,.14);--red-bg:rgba(248,113,113,.14)}}
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,sans-serif}
-main{max-width:1080px;margin:auto;padding:36px 22px}
-header{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:24px}
-h1,h2,p{margin:0} h1{font-size:clamp(24px,4vw,36px);line-height:1.2} h2{font-size:16px}
-.meta{color:var(--muted);margin-top:8px;overflow-wrap:anywhere}
-.status{color:var(--teal);white-space:nowrap;border:1px solid var(--line);border-radius:8px;padding:4px 10px}
+main{max-width:1280px;margin:auto;padding:24px 20px}
+header{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:16px;flex-wrap:wrap}
+h1,h2,p{margin:0} h1{font-size:clamp(22px,3.2vw,30px);line-height:1.2} h2{font-size:15px}
+.meta{color:var(--muted);margin-top:6px;overflow-wrap:anywhere;font-size:14px}
+.badges{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.badge{font-size:12px;color:var(--muted);background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:2px 9px;font-variant-numeric:tabular-nums}
+.badge.ok{color:var(--teal);border-color:color-mix(in srgb,var(--teal) 45%,var(--line))}
+.badge.warn{color:var(--amber);border-color:color-mix(in srgb,var(--amber) 45%,var(--line))}
+.badge.err{color:var(--red);border-color:color-mix(in srgb,var(--red) 45%,var(--line))}
+.actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.modelBar{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+button,input,select{font:inherit;color:inherit}
+.btn,.themeBtn,select,input{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:5px 10px;font-size:13.5px}
+.btn,.themeBtn{cursor:pointer;white-space:nowrap}
+.btn:hover:not(:disabled),.themeBtn:hover:not(:disabled){border-color:var(--teal);color:var(--text)}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.btn.primary{background:var(--teal);color:#081612;border-color:transparent;font-weight:600}
+.btn.danger{color:var(--red)}
+.btn.danger:hover:not(:disabled){border-color:var(--red)}
+.status{color:var(--teal);white-space:nowrap;border:1px solid var(--line);border-radius:8px;padding:4px 10px;font-weight:500;font-size:13.5px}
+.status.busy{color:var(--amber);border-color:color-mix(in srgb,var(--amber) 50%,var(--line))}
+.status.off{color:var(--muted)}
+.notice{margin:0 0 12px;padding:10px 14px;border-radius:10px;background:var(--red-bg);color:var(--red);border:1px solid color-mix(in srgb,var(--red) 40%,var(--line));font-size:13.5px;display:flex;justify-content:space-between;align-items:center;gap:12px}
+.authForm{margin:0 0 12px;padding:10px 14px;border-radius:10px;background:var(--panel);border:1px solid var(--line);display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.authForm input{flex:1 1 240px}
 .cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
-section,article{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}
+section,article{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:15px}
 article{display:flex;flex-direction:column;justify-content:space-between;min-width:0}
-.value{font-size:clamp(21px,3vw,31px);font-variant-numeric:tabular-nums;margin:8px 0}
-.detail{font-size:13px;color:var(--muted);overflow-wrap:anywhere}
-progress{display:block;width:100%;height:7px;margin:10px 0;accent-color:var(--teal)}
+.value{font-size:clamp(20px,2.8vw,29px);font-variant-numeric:tabular-nums;margin:6px 0;font-weight:600}
+.detail{font-size:12.5px;color:var(--muted);overflow-wrap:anywhere;line-height:1.45}
+progress{display:block;width:100%;height:7px;margin:8px 0;accent-color:var(--teal)}
 article:nth-child(even) progress{accent-color:var(--blue)}
 section{margin-top:12px}
+.grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:12px}
+.grid2 section{margin-top:0}
 .speedHeading{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}
 .speedLive{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:8px}
+.slots{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.slotPill{flex:1 1 130px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:12.5px;font-variant-numeric:tabular-nums}
+.slotPill.active{border-color:var(--teal);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--teal) 35%,transparent)}
+.slotHead{display:flex;justify-content:space-between;font-weight:600;margin-bottom:2px}
+.statRow{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:10px}
+.statBox{background:var(--panel2);border-radius:8px;padding:8px 10px}
+.statBox .k{font-size:12px;color:var(--muted)}
+.statBox .v{font-size:16px;font-weight:600;font-variant-numeric:tabular-nums;margin-top:2px}
 .speedTable{width:100%;margin-top:8px;border-collapse:collapse;font-variant-numeric:tabular-nums}
-.speedTable th,.speedTable td{padding:7px 4px;text-align:right}
+.speedTable th,.speedTable td{padding:6px 5px;text-align:right;font-size:13px}
 .speedTable th:first-child{text-align:left}
-.speedTable thead th{color:var(--muted);font-size:13px;font-weight:500}
+.speedTable thead th{color:var(--muted);font-size:12px;font-weight:500}
 .speedTable tbody th,.speedTable tbody td{border-top:1px solid var(--line)}
 .speedTable tbody th{font-weight:500}
 .legend{display:flex;flex-wrap:wrap;gap:6px 16px;color:var(--muted);font-size:13px;margin:8px 0}
 .legend span::before{content:'';display:inline-block;width:10px;height:3px;margin:0 6px 3px 0;background:var(--color)}
-canvas{display:block;width:100%;height:245px}
-footer{margin-top:14px;color:var(--muted);font-size:13px}
-@media(max-width:760px){.cards{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media(max-width:410px){main{padding:24px 12px} article{padding:11px}}
+canvas{display:block;width:100%;height:200px}
+
+/* Strata 风格请求检查器 */
+.reqPanel{padding:0;overflow:hidden}
+.reqBar{padding:14px 16px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.reqFilters{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.reqFilters input{width:200px;background:var(--bg)}
+.reqFilters select{background:var(--bg)}
+.workspace{display:grid;grid-template-columns:minmax(310px,38%) minmax(0,1fr);min-height:420px}
+.reqList{border-right:1px solid var(--line);max-height:580px;overflow:auto}
+.reqItem{display:block;width:100%;border:0;border-bottom:1px solid var(--line);border-radius:0;padding:12px 16px;text-align:left;background:transparent;cursor:pointer}
+.reqItem:hover{background:var(--panel2)}
+.reqItem.selected{background:var(--teal-bg);box-shadow:inset 3px 0 var(--teal)}
+.reqTop{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12.5px}
+.reqId{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.reqModel{font-size:12px;color:var(--muted);margin:4px 0 3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tag{font-size:11px;border-radius:5px;padding:1px 7px;background:var(--panel2);color:var(--muted);white-space:nowrap}
+.tag.completed{color:var(--teal);background:var(--teal-bg)}
+.tag.error,.tag.cancelled{color:var(--red);background:var(--red-bg)}
+.tag.queued,.tag.generating{color:var(--amber);background:var(--amber-bg)}
+.reqDetail{min-width:0;padding:16px}
+.emptyState{padding:64px 20px;text-align:center;color:var(--muted)}
+.emptyState strong{display:block;color:var(--text);font-size:16px;margin-bottom:6px}
+.detailHead{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+.detailTitle{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;overflow-wrap:anywhere}
+.facts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:14px 0}
+.fact{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+.fact span{font-size:11px;color:var(--muted);display:block}
+.fact b{font-weight:600;font-size:14.5px;font-variant-numeric:tabular-nums}
+.tabs{display:flex;align-items:center;gap:6px;border-bottom:1px solid var(--line);padding-bottom:10px;flex-wrap:wrap}
+.tabs button{padding:5px 10px;border:1px solid transparent;border-radius:7px;background:transparent;font-size:13px;cursor:pointer}
+.tabs button[aria-selected=true]{background:var(--panel2);border-color:var(--line);color:var(--teal);font-weight:600}
+.tabs .copyBtn{margin-left:auto;border-color:var(--line);background:var(--bg)}
+pre{margin:12px 0 0;padding:13px;background:var(--bg);border:1px solid var(--line);border-radius:9px;font:12.5px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:360px;overflow:auto;min-height:150px}
+
+footer{margin-top:14px;color:var(--muted);font-size:13px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}
+@media(max-width:960px){.workspace{grid-template-columns:1fr}.reqList{border-right:0;border-bottom:1px solid var(--line);max-height:280px}.facts{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:860px){.cards{grid-template-columns:repeat(2,minmax(0,1fr))}.grid2{grid-template-columns:1fr}}
+@media(max-width:460px){main{padding:18px 12px} article,section{padding:12px}.statRow{grid-template-columns:repeat(2,minmax(0,1fr))}.reqFilters input{width:100%}}
 </style>
 </head>
 <body>
 <main>
   <header>
-    <div><h1>推理资源监控</h1><p id="model" class="meta">正在读取模型信息</p></div>
-    <span id="state" class="status" role="status">正在连接</span>
-  </header>
-  <div class="cards">
-    <article><h2>CPU</h2><p class="value" id="cpu">—</p><progress id="cpuBar" aria-label="整机 CPU 占用" max="100"></progress><p id="cpuDetail" class="detail">整机占用</p></article>
-    <article><h2>GPU</h2><p class="value" id="gpu">—</p><progress id="gpuBar" aria-label="GPU 计算引擎占用" max="100"></progress><p id="gpuDetail" class="detail">等待采样</p></article>
-    <article><h2>系统内存</h2><p class="value" id="ram">—</p><progress id="ramBar" aria-label="系统内存占用" max="100"></progress><p id="ramDetail" class="detail">等待采样</p></article>
-    <article><h2>显存</h2><p class="value" id="vram">—</p><progress id="vramBar" aria-label="推理引擎显存分配比例" max="100"></progress><p class="detail">推理引擎分配 / 设备总量</p></article>
-  </div>
-  <section aria-labelledby="speedTitle">
-    <div class="speedHeading">
-      <h2 id="speedTitle">推理速度</h2>
-      <p class="detail">tok/s · Prefill 只计未命中缓存的 token</p>
+    <div>
+      <h1>推理资源监控</h1>
+      <p id="model" class="meta">正在读取模型信息</p>
+      <div class="badges" id="badges"></div>
     </div>
-    <div id="speedLive" hidden>
-      <div class="speedLive">
-        <div><p class="detail">Prefill</p><p id="livePrefill" class="value">—</p></div>
-        <div><p class="detail">Decode</p><p id="liveDecode" class="value">—</p></div>
+    <div class="actions">
+      <div class="modelBar">
+        <select id="modelSelect" aria-label="选择本地模型" title="选择要切换的本地模型">
+          <option value="">正在扫描模型…</option>
+        </select>
+        <button id="switchBtn" class="btn primary" type="button" disabled>切换模型</button>
+        <button id="unloadBtn" class="btn" type="button" disabled>卸载</button>
       </div>
+      <span id="state" class="status" role="status">正在连接</span>
+      <button id="keyBtn" class="themeBtn" type="button" hidden>API Key</button>
+      <button id="themeBtn" class="themeBtn" type="button" title="切换浅色/深色" aria-label="切换浅色或深色主题">浅色</button>
     </div>
-    <div id="speedHistory" hidden>
-      <table class="speedTable" aria-label="最近完成请求的平均推理速度">
-        <thead><tr><th scope="col">最近请求</th><th scope="col">Prefill</th><th scope="col">Decode</th></tr></thead>
-        <tbody>
-          <tr><th scope="row">1 次</th><td id="prefill1">—</td><td id="decode1">—</td></tr>
-          <tr><th scope="row">5 次 <span id="samples5" class="detail"></span></th><td id="prefill5">—</td><td id="decode5">—</td></tr>
-          <tr><th scope="row">15 次 <span id="samples15" class="detail"></span></th><td id="prefill15">—</td><td id="decode15">—</td></tr>
-        </tbody>
-      </table>
+  </header>
+
+  <div id="notice" class="notice" hidden>
+    <span id="noticeText"></span>
+    <button id="noticeClose" class="btn" type="button" style="padding:2px 8px;font-size:12px">关闭</button>
+  </div>
+
+  <form id="authForm" class="authForm" hidden>
+    <input id="apiKeyInput" type="password" placeholder="输入 QWEN4_API_KEY（仅保存在当前标签页会话）">
+    <button class="btn primary" type="submit">保存</button>
+    <button id="authCancel" class="btn" type="button">取消</button>
+  </form>
+
+  <div class="cards">
+    <article>
+      <h2>CPU</h2>
+      <p class="value" id="cpu">—</p>
+      <progress id="cpuBar" aria-label="整机 CPU 占用" max="100"></progress>
+      <p id="cpuDetail" class="detail">整机占用</p>
+    </article>
+    <article>
+      <h2>GPU</h2>
+      <p class="value" id="gpu">—</p>
+      <progress id="gpuBar" aria-label="GPU 计算引擎占用" max="100"></progress>
+      <p id="gpuDetail" class="detail">等待采样</p>
+    </article>
+    <article>
+      <h2>系统内存</h2>
+      <p class="value" id="ram">—</p>
+      <progress id="ramBar" aria-label="系统内存占用" max="100"></progress>
+      <p id="ramDetail" class="detail">等待采样</p>
+    </article>
+    <article>
+      <h2>显存 / MoE 缓存</h2>
+      <p class="value" id="vram">—</p>
+      <progress id="vramBar" aria-label="推理引擎显存分配比例" max="100"></progress>
+      <p id="vramDetail" class="detail">推理引擎分配 / 设备总量</p>
+    </article>
+  </div>
+
+  <div class="grid2">
+    <section aria-labelledby="speedTitle">
+      <div class="speedHeading">
+        <h2 id="speedTitle">推理速度</h2>
+        <p class="detail">tok/s · Prefill 只计未命中缓存</p>
+      </div>
+      <div id="speedLive" hidden>
+        <div class="speedLive">
+          <div><p class="detail">Prefill</p><p id="livePrefill" class="value">—</p></div>
+          <div><p class="detail">Decode</p><p id="liveDecode" class="value">—</p></div>
+        </div>
+      </div>
+      <div id="speedHistory">
+        <table class="speedTable">
+          <thead><tr><th>统计窗口</th><th>Prefill</th><th>Decode</th></tr></thead>
+          <tbody>
+            <tr><th>最近 1 次</th><td id="prefill1">—</td><td id="decode1">—</td></tr>
+            <tr><th>最近 5 次<span id="samples5" class="detail"></span></th><td id="prefill5">—</td><td id="decode5">—</td></tr>
+            <tr><th>最近 15 次<span id="samples15" class="detail"></span></th><td id="prefill15">—</td><td id="decode15">—</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p id="speedDetail" class="detail" style="margin-top:6px"></p>
+    </section>
+
+    <section aria-labelledby="sessionTitle">
+      <div class="speedHeading">
+        <h2 id="sessionTitle">会话、上下文与并发槽位</h2>
+        <p id="ctxSummary" class="detail">—</p>
+      </div>
+      <progress id="ctxBar" aria-label="当前上下文占用" max="100"></progress>
+      <div class="statRow">
+        <div class="statBox"><div class="k">累计请求</div><div class="v" id="totReq">0</div></div>
+        <div class="statBox"><div class="k">前缀缓存命中</div><div class="v" id="prefixHit">—</div></div>
+        <div class="statBox"><div class="k">累计生成</div><div class="v" id="totGen">0</div></div>
+      </div>
+      <div class="slots" id="slotList"></div>
+    </section>
+  </div>
+
+  <section aria-labelledby="chartTitle">
+    <div class="speedHeading">
+      <h2 id="chartTitle">近 60 秒利用率</h2>
+      <p id="hwSummary" class="detail"></p>
     </div>
-    <p id="speedDetail" class="detail">等待采样</p>
-  </section>
-  <section>
-    <h2>最近 60 秒的利用率</h2>
     <div class="legend">
-      <span style="--color:var(--teal)">整机 CPU</span>
+      <span style="--color:var(--teal)">CPU</span>
       <span style="--color:var(--blue)">GPU 计算</span>
       <span style="--color:var(--amber)">GPU 拷贝</span>
     </div>
-    <canvas id="chart" role="img" aria-label="CPU、GPU 计算和拷贝利用率的时间趋势"></canvas>
+    <canvas id="chart"></canvas>
   </section>
-  <footer id="queue"></footer>
+
+  <section class="reqPanel" aria-labelledby="recentTitle">
+    <div class="reqBar">
+      <div>
+        <h2 id="recentTitle">请求记录与详情检查器</h2>
+        <p class="detail">内存中保留最近 30 条请求（含输入、输出、思考过程与耗时分解，不写入磁盘）</p>
+      </div>
+      <div class="reqFilters">
+        <span id="reqCount" class="detail">0 条</span> <button type="button" id="reqPrev" class="tabBtn" style="padding:2px 8px">上一页</button> <button type="button" id="reqNext" class="tabBtn" style="padding:2px 8px">下一页</button>
+        <input id="reqSearch" aria-label="筛选请求" placeholder="搜索 ID / 权重名 / 状态">
+        <select id="reqFilter" aria-label="请求状态筛选">
+          <option value="all">全部状态</option>
+          <option value="active">进行中</option>
+          <option value="completed">已完成</option>
+          <option value="error">错误 / 取消</option>
+        </select>
+      </div>
+    </div>
+    <div class="workspace">
+      <div id="reqList" class="reqList">
+        <div class="emptyState">暂无请求记录</div>
+      </div>
+      <div class="reqDetail">
+        <div id="noSelection" class="emptyState">
+          <strong>未选择请求</strong>
+          点击左侧任意请求，查看耗时分解、输入载荷、模型输出与思考过程。
+        </div>
+        <div id="selection" hidden>
+          <div class="detailHead">
+            <span id="detailTitle" class="detailTitle"></span>
+            <div style="display:flex;align-items:center;gap:8px">
+              <span id="detailStatus" class="tag"></span>
+              <span id="detailTime" class="detail"></span>
+            </div>
+          </div>
+          <div class="facts">
+            <div class="fact"><span>总耗时 (Wall)</span><b id="detailWall">—</b></div>
+            <div class="fact"><span>排队耗时 (Queue)</span><b id="detailQueue">—</b></div>
+            <div class="fact"><span>首字延迟 (TTFT)</span><b id="detailFirst">—</b></div>
+            <div class="fact"><span>Decode 速度</span><b id="detailSpeed">—</b></div>
+            <div class="fact"><span>Prefill 速度</span><b id="detailPrefill">—</b></div>
+            <div class="fact"><span>提示 / 命中</span><b id="detailPrompt">—</b></div>
+            <div class="fact"><span>生成 Token</span><b id="detailTokens">—</b></div>
+            <div class="fact"><span>格式 / 权重</span><b id="detailFormat">—</b></div>
+          </div>
+          <div id="detailError" class="notice" style="margin-bottom:12px" hidden></div>
+          <div class="tabs" role="tablist">
+            <button type="button" data-pane="output" aria-selected="true">Output</button>
+            <button type="button" data-pane="reasoning" aria-selected="false">Reasoning</button>
+            <button type="button" data-pane="input" aria-selected="false">Input</button>
+            <button type="button" data-pane="response" aria-selected="false">Response</button>
+          <button type="button" class="tabBtn" data-pane="telemetry" aria-selected="false">全链路遥测</button>
+            <button id="copyBtn" class="copyBtn" type="button">复制</button>
+          </div>
+          <pre id="detailContent"></pre>
+          <p id="contentNote" class="detail" style="margin-top:8px"></p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <span id="queue">正在等待采样</span>
+    <span id="uptime"></span>
+  </footer>
 </main>
 <script>
 const el = id => document.getElementById(id);
-const rate = n => n == null ? '—' : n.toFixed(1);
 const pct = n => n == null ? '—' : n.toFixed(1) + '%';
+const rate = n => n == null ? '—' : n.toFixed(1);
+const tps = n => n == null ? '—' : n.toFixed(1) + ' tok/s';
+const sec = n => n == null ? '—' : (n < 10 ? n.toFixed(2) : n.toFixed(1)) + 's';
 const gib = n => n == null ? '—' : (n / 1073741824).toFixed(2) + ' GiB';
 const usage = (used,total) => used == null || !total ? null : Math.min(100, 100 * used / total);
 const peak = values => values.length ? Math.max(...values) : null;
+const fmtInt = n => n == null ? '—' : Number(n).toLocaleString('zh-CN');
+const fmtUptime = s => {
+  if (s == null) return '';
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+  return '已运行 ' + (d ? d + '天 ' : '') + (h ? h + '小时 ' : '') + m + '分钟';
+};
+const fmtClock = ts => {
+  if (!ts) return '—';
+  const d = typeof ts === 'number' ? new Date(ts * 1000) : new Date(ts);
+  return d.toLocaleTimeString('zh-CN', {hour12:false});
+};
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
 const history = [];
-const colors = getComputedStyle(document.documentElement);
+let colors = getComputedStyle(document.documentElement);
 const series = [['cpu','--teal'],['gpu','--blue'],['copy','--amber']];
+
+let apiKey = '';
+try { apiKey = sessionStorage.getItem('qwen4.monitor.key') || ''; } catch {}
+let modelCatalog = [];
+let lastActivePath = '';
+let lastSwitching = false;
+let localOperating = false;
+let noticeDismissedErr = '';
+
+let reqRecords = [];
+let selectedId = null;
+let selectedDetail = null;
+let activePane = 'output';
+
+function applyTheme(theme) {
+  if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
+  else delete document.documentElement.dataset.theme;
+  colors = getComputedStyle(document.documentElement);
+  el('themeBtn').textContent = document.documentElement.dataset.theme === 'dark' ? '浅色' : '深色';
+  draw();
+}
+(function initTheme() {
+  let saved = null;
+  try { saved = localStorage.getItem('qwen4-theme'); } catch {}
+  applyTheme(saved === 'light' || saved === 'dark' ? saved : (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
+  el('themeBtn').addEventListener('click', () => {
+    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    applyTheme(next);
+    try { localStorage.setItem('qwen4-theme', next); } catch {}
+  });
+})();
+
+function showNotice(msg) {
+  if (!msg) { el('notice').hidden = true; el('noticeText').textContent = ''; return; }
+  el('noticeText').textContent = msg;
+  el('notice').hidden = false;
+}
+el('noticeClose').onclick = () => { noticeDismissedErr = el('noticeText').textContent; showNotice(''); };
+
+async function apiFetch(path, body) {
+  const headers = {};
+  if (apiKey) headers['Authorization'] = 'Bearer ' + apiKey;
+  const opt = {cache: 'no-store', headers, signal: AbortSignal.timeout(8000)};
+  if (body !== undefined) {
+    opt.method = 'POST';
+    headers['Content-Type'] = 'application/json';
+    opt.body = JSON.stringify(body);
+  }
+  const r = await fetch(path, opt);
+  const txt = await r.text();
+  let data = null;
+  try { data = txt ? JSON.parse(txt) : null; } catch {}
+  if (!r.ok) {
+    const msg = data?.error?.message || ('HTTP ' + r.status);
+    throw new Error(msg);
+  }
+  return data;
+}
+
+async function refreshModels() {
+  try {
+    const data = await apiFetch('/api/models');
+    modelCatalog = data.models || [];
+    const sel = el('modelSelect');
+    const prevVal = sel.value;
+    if (!modelCatalog.length) {
+      sel.innerHTML = '<option value="">未发现可用 UD-IQ4_XS 模型</option>';
+    } else {
+      sel.innerHTML = modelCatalog.map(m =>
+        `<option value="${esc(m.path)}">${esc(m.name)} (${gib(m.size_bytes)})${m.active ? ' · 当前' : ''}</option>`
+      ).join('');
+      if (prevVal && modelCatalog.some(m => m.path === prevVal) && !lastSwitching) {
+        sel.value = prevVal;
+      } else if (data.active_path) {
+        sel.value = data.active_path;
+      }
+    }
+    updateModelControls(data);
+  } catch (e) {
+    // 忽略瞬时扫描错误
+  }
+}
+
+function updateModelControls(ms) {
+  const switching = Boolean(ms?.switching) || localOperating;
+  const loaded = Boolean(ms?.loaded);
+  const activePath = ms?.active_path || '';
+  const sel = el('modelSelect');
+  sel.disabled = switching || !modelCatalog.length;
+  const chosen = sel.value;
+  el('switchBtn').disabled = switching || !chosen || (loaded && chosen === activePath);
+  el('switchBtn').textContent = switching ? (ms?.target_name ? '切换中…' : '处理中…') : (loaded ? '切换模型' : '加载选中');
+  el('unloadBtn').disabled = switching;
+  el('unloadBtn').textContent = loaded ? '卸载' : '加载';
+  el('unloadBtn').className = loaded ? 'btn danger' : 'btn';
+}
+
+el('modelSelect').addEventListener('change', () => {
+  const chosen = el('modelSelect').value;
+  el('switchBtn').disabled = lastSwitching || localOperating || !chosen || (el('unloadBtn').textContent === '卸载' && chosen === lastActivePath);
+});
+
+el('switchBtn').addEventListener('click', async () => {
+  const target = el('modelSelect').value;
+  if (!target) return;
+  localOperating = true;
+  noticeDismissedErr = '';
+  showNotice('');
+  updateModelControls({switching: true, loaded: el('unloadBtn').textContent === '卸载', active_path: lastActivePath});
+  try {
+    await apiFetch('/api/model/switch', {path: target});
+    await refreshModels();
+  } catch (e) {
+    showNotice('模型切换失败：' + e.message);
+  } finally {
+    localOperating = false;
+  }
+});
+
+el('unloadBtn').addEventListener('click', async () => {
+  const isLoaded = el('unloadBtn').textContent === '卸载';
+  localOperating = true;
+  noticeDismissedErr = '';
+  showNotice('');
+  updateModelControls({switching: true, loaded: isLoaded, active_path: lastActivePath});
+  try {
+    await apiFetch(isLoaded ? '/api/model/unload' : '/api/model/load', {});
+    await refreshModels();
+  } catch (e) {
+    showNotice((isLoaded ? '卸载' : '加载') + '失败：' + e.message);
+  } finally {
+    localOperating = false;
+  }
+});
+
+el('keyBtn').onclick = () => { el('authForm').hidden = !el('authForm').hidden; if (!el('authForm').hidden) el('apiKeyInput').focus(); };
+el('authCancel').onclick = () => { el('authForm').hidden = true; };
+el('authForm').onsubmit = async e => {
+  e.preventDefault();
+  apiKey = el('apiKeyInput').value.trim();
+  try { sessionStorage.setItem('qwen4.monitor.key', apiKey); } catch {}
+  el('authForm').hidden = true;
+  await refreshRequests();
+};
 
 function draw() {
   const canvas = el('chart');
@@ -147,7 +506,7 @@ function showSpeed(speed) {
   if (running) {
     el('livePrefill').textContent = rate(speed.live.prefill);
     el('liveDecode').textContent = rate(speed.live.decode);
-    el('speedDetail').textContent = speed.phase === 'prefill' ? '正在预填充' : '正在生成';
+    el('speedDetail').textContent = speed.phase === 'prefill' ? '正在预填充…' : '正在生成…';
     return;
   }
   for (const windowSize of [1,5,15]) {
@@ -155,10 +514,212 @@ function showSpeed(speed) {
     el('prefill'+windowSize).textContent = rate(sample.prefill);
     el('decode'+windowSize).textContent = rate(sample.decode);
     if (windowSize > 1) {
-      el('samples'+windowSize).textContent = sample.requests > 0 && sample.requests < windowSize ? '（已有 '+sample.requests+' 次）' : '';
+      el('samples'+windowSize).textContent = sample.requests > 0 && sample.requests < windowSize ? '（'+sample.requests+'次）' : '';
     }
   }
   el('speedDetail').textContent = speed.averages[1].requests ? '' : '暂无已完成请求';
+}
+
+const isActiveState = s => s === 'queued' || s === 'generating';
+const stateLabel = s => ({queued:'排队中', generating:'生成中', completed:'已完成', cancelled:'已取消', error:'错误'}[s] || s || '—');
+
+function formatMaybeJson(text, rawPane) {
+  if (!text) return '';
+  if (rawPane === 'input' || rawPane === 'response' || text.trim().startsWith('{') || text.trim().startsWith('[')) {
+    try { return JSON.stringify(JSON.parse(text), null, 2); } catch {}
+  }
+  return text;
+}
+
+function formatTelemetrySummary(tel) {
+  if (!tel) return '（无遥测数据：可能为历史记录或已关闭遥测）';
+  const na = (v, unit = '') => (v === null || v === undefined) ? 'N/A (unavailable)' : (typeof v === 'number' ? (Number.isInteger(v) ? v : v.toFixed(2)) + unit : String(v) + unit);
+  const pct = v => (v === null || v === undefined) ? 'N/A (unavailable)' : (v * 100).toFixed(1) + '%';
+  const mb = b => (b === null || b === undefined) ? 'N/A (unavailable)' : (b / 1048576).toFixed(1) + ' MiB';
+  const hw = tel.hw_measured || {};
+  const g = hw.gpu || {}, ge = hw.gpu_engines || {}, gv = hw.gpu_vram || {}, c = hw.cpu || {}, m = hw.memory || {}, pc = hw.pcie || {};
+  const ei = tel.engine_internal || {};
+  const mm = tel.multimodal || {};
+  const lc = tel.lifecycle_ms || {};
+  const dv = tel.derived || {};
+  const lines = [
+    '=== [1] 硬件实测 (hw_measured) ===',
+    `GPU 功耗/上限: ${na(g.power_w, ' W')} / ${na(g.power_cap_w, ' W')} | 频率: ${na(g.freq_mhz, ' MHz')} / ${na(g.freq_max_mhz, ' MHz')}`,
+    `GPU 温度 (核心/显存): ${na(g.temp_pkg_c, ' °C')} / ${na(g.temp_vram_c, ' °C')} | 降频: ${g.throttle ? JSON.stringify(g.throttle) : 'N/A (unavailable)'}`,
+    `GPU 引擎利用率: CCS=${na(ge.ccs, '%')} BCS=${na(ge.bcs, '%')} RCS=${na(ge.rcs, '%')}`,
+    `GPU 显存: ${mb(gv.allocated_bytes)} / ${mb(gv.total_bytes)} | PCIe 链路: ${na(pc.current_speed)} x${na(pc.current_width)} (max ${na(pc.max_speed)} x${na(pc.max_width)})`,
+    `CPU 整体/进程: ${na(c.host_percent, '%')} / ${na(c.process_cores, ' cores')} (${na(c.process_percent, '%')}) | 频率: ${na(c.freq_mhz, ' MHz')} | 线程数: ${na(c.process_threads)}`,
+    `系统内存/进程 RSS: ${mb(m.used_bytes)} / ${mb(m.total_bytes)} | RSS=${mb(m.process_rss_bytes)}`,
+    '',
+    '=== [2] 引擎内部统计 (engine_internal) ===',
+    `Tokens: prompt=${na(ei.prompt_tokens)}, cached=${na(ei.cached_tokens)}, new=${na(ei.new_prompt_tokens)}, completion=${na(ei.completion_tokens)}`,
+    `批大小: n_batch=${na(ei.effective_n_batch)}, effective_n_ubatch=${na(ei.effective_n_ubatch)}`,
+    `MoE 缓存命中: ${na(ei.moe_hits)} / ${na(ei.moe_lookups)} (${pct(ei.moe_hit_rate)}) | 预填专家 GPU=${na(ei.prefill_gpu_experts)} vs CPU=${na(ei.prefill_cpu_experts)}`,
+    `MoE 流式传输: ${na(ei.pf_stream_experts)} 专家, ${mb(ei.pf_stream_bytes)}, stream=${na(ei.pf_stream_ms, ' ms')}, cpu_tail=${na(ei.pf_cpu_moe_ms, ' ms')}`,
+    `KV 借页/回落: VRAM借页=${na(ei.kv_grow_pages)}/${na(ei.kv_grow_max_pages)}, 锁页回落=${na(ei.kv_host_pages)} 页 | 锁页内存=${mb(ei.pinned_host_bytes)}`,
+    `PCIe 拷贝: H2D=${mb(ei.h2d_bytes)} (${na(ei.h2d_ms, ' ms')}), D2H=${mb(ei.d2h_bytes)} (${na(ei.d2h_ms, ' ms')}) | head_alias回传=${na(ei.head_alias_restore_ms, ' ms')}`,
+    `MTP 投机解码: accepted=${na(ei.mtp_accepted)} / drafted=${na(ei.mtp_drafted)} (${pct(ei.mtp_accept_rate)})`,
+    '',
+    '=== [3] 多模态 (multimodal) ===',
+    mm.enabled
+      ? `图片=${mm.images}, 视频=${mm.videos}, 帧数=${mm.frames}, 视觉Token=${mm.vision_tokens} | 解码=${na(mm.video_decode_ms,' ms')}, 采样=${na(mm.sample_ms,' ms')}, 预处理=${na(mm.preprocess_ms,' ms')}, ViT编码=${na(mm.vision_encode_ms,' ms')}, 传输=${na(mm.embed_transfer_ms,' ms')}, LLM预填=${na(mm.llm_prefill_ms,' ms')}`
+      : '纯文本请求（未启用多模态路径）',
+    '',
+    '=== [4] 请求生命周期 (lifecycle_ms) ===',
+    `排队=${na(lc.queue_ms,' ms')} | 解析=${na(lc.parse_ms,' ms')} | 分词=${na(lc.tokenize_ms,' ms')} | 缓存匹配=${na(lc.cache_match_ms,' ms')} | 预填=${na(lc.prefill_ms,' ms')} (save_prefix=${na(lc.save_prefix_ms,' ms')}) | TTFT=${na(lc.ttft_ms,' ms')} | 解码=${na(lc.decode_ms,' ms')} | 端到端=${na(lc.wallclock_ms,' ms')}`,
+    '',
+    '=== [5] 推导指标 (derived) ===',
+    `预填速率: 纯计算=${na(dv.pure_compute_prefill_tps,' tok/s')} | 有效新增=${na(dv.effective_new_prefill_tps,' tok/s')} | 端到端=${na(dv.e2e_prefill_tps,' tok/s')}`,
+    `有效带宽: H2D=${na(dv.effective_h2d_gbps,' GB/s')} | D2H=${na(dv.effective_d2h_gbps,' GB/s')} | GPU专家占比=${pct(dv.gpu_expert_ratio)} | 流式/CPU重叠度=${pct(dv.moe_stream_cpu_overlap)}`,
+    `时间序列采样点数: ${(tel.timeseries || []).length} (level=${na(tel.telemetry_level)})`,
+    '',
+    '--- 原始遥测 JSON ---',
+    JSON.stringify(tel, null, 2)
+  ];
+  return lines.join('\n');
+}
+
+function renderPaneContent() {
+  if (!selectedDetail) return;
+  if (activePane === 'telemetry') {
+    el('detailContent').textContent = formatTelemetrySummary(selectedDetail.telemetry);
+    el('contentNote').textContent = '全链路性能遥测：明确区分硬件实测值、引擎内部统计值与推导值，不可用字段标记为 N/A。';
+    return;
+  }
+  const raw = selectedDetail[activePane] || '';
+  el('detailContent').textContent = raw ? formatMaybeJson(raw, activePane) : '（此项内容为空）';
+  const noteMap = {
+    output: selectedDetail.error ? '模型返回错误，保留已生成的原始输出。' : '模型最终文本输出。',
+    reasoning: '模型思考过程（reasoning_content），仅在开启思考时产生。',
+    input: '客户端发送的原始请求体 JSON。',
+    response: '服务端组装的 API 响应体（流式请求为等效汇总 JSON）。'
+  };
+  el('contentNote').textContent = noteMap[activePane] + (selectedDetail[activePane + '_truncated'] ? '（内容超过 256 KiB，检查器已截断展示；实际 API 响应未被截断）' : '');
+}
+
+async function loadDetail(id) {
+  if (!id) return;
+  try {
+    const d = await apiFetch('/api/requests?id=' + encodeURIComponent(id));
+    if (selectedId !== id) return;
+    selectedDetail = d;
+    el('selection').hidden = false;
+    el('noSelection').hidden = true;
+    el('detailTitle').textContent = `${d.id} · ${d.path}`;
+    el('detailStatus').textContent = stateLabel(d.state);
+    el('detailStatus').className = 'tag ' + d.state;
+    el('detailTime').textContent = fmtClock(d.started_at);
+    el('detailWall').textContent = sec(d.wallclock_s);
+    el('detailQueue').textContent = sec(d.queue_s);
+    el('detailFirst').textContent = sec(d.first_token_s);
+    el('detailSpeed').textContent = tps(d.decode_tps);
+    el('detailPrefill').textContent = tps(d.prefill_tps);
+    el('detailPrompt').textContent = `${fmtInt(d.prompt_tokens)} / ${fmtInt(d.cached_tokens)}`;
+    el('detailTokens').textContent = fmtInt(d.completion_tokens);
+    el('detailFormat').textContent = `${d.response_format || 'text'} · ${d.model_name || '—'}`;
+    if (d.error?.message) {
+      el('detailError').textContent = d.error.message;
+      el('detailError').hidden = false;
+    } else {
+      el('detailError').hidden = true;
+    }
+    renderPaneContent();
+  } catch {}
+}
+
+function renderRequestList() {
+  const q = el('reqSearch').value.trim().toLowerCase();
+  const f = el('reqFilter').value;
+  const filtered = reqRecords.filter(r => {
+    const active = isActiveState(r.state);
+    const err = r.state === 'error' || r.state === 'cancelled' || r.has_error;
+    if (f === 'active' && !active) return false;
+    if (f === 'completed' && r.state !== 'completed') return false;
+    if (f === 'error' && !err) return false;
+    if (!q) return true;
+    return [r.id, r.path, r.model_name, r.state].join(' ').toLowerCase().includes(q);
+  });
+  el('reqCount').textContent = `${filtered.length} / ${reqRecords.length} 条`;
+  const box = el('reqList');
+  if (!filtered.length) {
+    box.innerHTML = `<div class="emptyState">${reqRecords.length ? '无匹配筛选条件的请求' : '暂无请求记录'}</div>`;
+    return;
+  }
+  box.innerHTML = filtered.map(r => {
+    const sel = r.id === selectedId ? ' selected' : '';
+    const mode = (r.stream ? '流式' : '非流') + (r.thinking ? '+思考' : '') + (r.has_vision ? `+多模态(${r.vision_tokens}vtok)` : '');
+    const tokSummary = `${fmtInt(r.prompt_tokens)}→${fmtInt(r.completion_tokens)} tok`;
+    return `<button type="button" class="reqItem${sel}" data-id="${esc(r.id)}">` +
+      `<div class="reqTop"><span class="reqId">${esc(r.id)}</span><span class="tag ${esc(r.state)}">${esc(stateLabel(r.state))}</span></div>` +
+      `<div class="reqModel">${esc(r.model_name || '—')} · ${mode}</div>` +
+      `<div class="reqTop detail"><span>${fmtClock(r.started_at)} · ${tokSummary}</span><span>${tps(r.decode_tps)} · ${sec(r.wallclock_s)}</span></div>` +
+    `</button>`;
+  }).join('');
+  box.querySelectorAll('.reqItem').forEach(btn => {
+    btn.onclick = () => {
+      selectedId = btn.dataset.id;
+      renderRequestList();
+      loadDetail(selectedId);
+    };
+  });
+}
+
+el('reqSearch').oninput = renderRequestList;
+el('reqFilter').onchange = renderRequestList;
+document.querySelectorAll('[data-pane]').forEach(btn => {
+  btn.onclick = () => {
+    activePane = btn.dataset.pane;
+    document.querySelectorAll('[data-pane]').forEach(b => b.setAttribute('aria-selected', String(b === btn)));
+    renderPaneContent();
+  };
+});
+el('copyBtn').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(el('detailContent').textContent);
+    el('copyBtn').textContent = '已复制';
+    setTimeout(() => { el('copyBtn').textContent = '复制'; }, 1500);
+  } catch {
+    showNotice('无法访问剪贴板，请手动选中复制。');
+  }
+};
+
+let reqPageOffset = 0;
+const reqPageLimit = 30;
+let reqTotalCount = 0;
+let reqStorageMeta = '';
+
+if (el('reqPrev')) {
+  el('reqPrev').onclick = () => {
+    if (reqPageOffset >= reqPageLimit) { reqPageOffset -= reqPageLimit; refreshRequests(); }
+  };
+}
+if (el('reqNext')) {
+  el('reqNext').onclick = () => {
+    if (reqPageOffset + reqPageLimit < reqTotalCount) { reqPageOffset += reqPageLimit; refreshRequests(); }
+  };
+}
+
+async function refreshRequests() {
+  try {
+    const q = el('reqSearch') ? el('reqSearch').value.trim() : '';
+    const f = el('reqFilter') ? el('reqFilter').value : '';
+    const params = new URLSearchParams({ offset: String(reqPageOffset), limit: String(reqPageLimit) });
+    if (f && f !== 'all' && f !== 'active' && f !== 'error') params.set('state', f);
+    if (q) params.set('q', q);
+    const data = await apiFetch('/api/requests?' + params.toString());
+    reqRecords = data.requests || [];
+    reqTotalCount = data.total ?? reqRecords.length;
+    const mb = data.storage_bytes ? (data.storage_bytes / 1048576).toFixed(1) + ' MiB' : '0 MiB';
+    reqStorageMeta = (data.persisted ? `持久化 ${reqTotalCount} 条 (${mb})` : `内存 ${reqTotalCount} 条`) +
+                     (data.vision_loaded ? ' · 多模态就绪' : '');
+    renderRequestList();
+    if (el('reqCount')) {
+      const page = Math.floor(reqPageOffset / reqPageLimit) + 1;
+      const pages = Math.max(1, Math.ceil(reqTotalCount / reqPageLimit));
+      el('reqCount').textContent = `${reqStorageMeta} · 第 ${page}/${pages} 页`;
+    }
+    if (selectedId) await loadDetail(selectedId);
+  } catch {}
 }
 
 async function update() {
@@ -166,35 +727,126 @@ async function update() {
     const response = await fetch('/metrics', {cache:'no-store', signal:AbortSignal.timeout(3000)});
     if (!response.ok) throw new Error('HTTP '+response.status);
     const m = await response.json();
-    const engines = Object.entries(m.gpu_engines);
+    const engines = Object.entries(m.gpu_engines || {});
     const compute = peak(engines.filter(([key,v]) => /^(ccs|rcs)/.test(key) && v != null).map(([,v]) => v));
     const copy = peak(engines.filter(([key,v]) => key.startsWith('bcs') && v != null).map(([,v]) => v));
-    el('model').textContent = m.model + ' · ' + (m.gpu.name || m.backend.toUpperCase());
-    el('state').textContent = m.generating ? '推理中' : '就绪';
+    const hw = m.gpu_hw || {};
+    const s = m.session || {};
+    const auth = m.auth || {};
+    const ms = m.model_switch || {switching: false, loaded: m.loaded !== false, active_path: '', active_name: ''};
+
+    el('keyBtn').hidden = !(auth.enabled && !auth.exempt_local);
+
+    const activeChanged = ms.active_path && ms.active_path !== lastActivePath;
+    const switchFinished = lastSwitching && !ms.switching;
+    lastActivePath = ms.active_path || '';
+    lastSwitching = Boolean(ms.switching);
+    if (activeChanged || switchFinished || !modelCatalog.length) refreshModels();
+    else updateModelControls(ms);
+
+    if (ms.error && ms.error !== noticeDismissedErr) showNotice('模型操作失败：' + ms.error);
+
+    const gpuLabel = m.gpu?.name || (m.backend ? m.backend.toUpperCase() : 'GPU');
+    const weightLabel = ms.loaded ? (ms.active_name || '已加载') : '未加载';
+    el('model').textContent = `${m.model} · 权重：${weightLabel} · ${gpuLabel}`;
+
+    const stateEl = el('state');
+    if (ms.switching) {
+      stateEl.textContent = ms.target_name ? `切换至 ${ms.target_name}…` : '卸载/切换中…';
+      stateEl.className = 'status busy';
+    } else if (!ms.loaded) {
+      stateEl.textContent = '已卸载';
+      stateEl.className = 'status off';
+    } else if (m.generating) {
+      stateEl.textContent = m.speed?.phase === 'prefill' ? '预填充中' : '生成中';
+      stateEl.className = 'status busy';
+    } else {
+      stateEl.textContent = '就绪';
+      stateEl.className = 'status';
+    }
+
+    const badges = [];
+    if (ms.loaded) {
+      if (s.max_ctx) badges.push('<span class="badge">上下文 ' + Math.round(s.max_ctx/1024) + 'K · batch ' + s.batch + '</span>');
+      badges.push('<span class="badge ' + (s.mtp_enabled ? 'ok' : '') + '">MTP ' + (s.mtp_enabled ? '开启' : '关闭') + '</span>');
+      if (s.cache_slots_total) badges.push('<span class="badge">并发缓存槽位 ' + (s.cache_slots_used||0) + '/' + s.cache_slots_total + '</span>');
+    } else {
+      badges.push('<span class="badge warn">模型已卸载（显存已释放）</span>');
+    }
+    badges.push('<span class="badge ' + (auth.enabled ? 'ok' : 'warn') + '">API Key ' +
+      (auth.enabled ? (auth.exempt_local ? '已启用(内网免密)' : '已启用') : '未启用') + '</span>');
+    el('badges').innerHTML = badges.join('');
+
     showSpeed(m.speed);
-    el('queue').textContent = '排队请求 '+m.waiting_requests+' · 每秒更新';
+    el('queue').textContent = '排队请求 ' + (m.waiting_requests || 0) + ' · 每秒更新';
+    el('uptime').textContent = fmtUptime(m.uptime_sec);
+
     el('cpu').textContent = pct(m.cpu.host_percent);
+    el('cpuDetail').textContent = m.cpu.process_cores == null ? '整机占用' : '推理进程 ' + m.cpu.process_cores.toFixed(2) + ' 核';
     el('gpu').textContent = pct(compute);
-    el('cpuDetail').textContent = m.cpu.process_cores == null ? '整机占用' : '推理进程 '+m.cpu.process_cores.toFixed(2)+' 核';
-    el('gpuDetail').textContent = compute == null && copy == null ? 'GPU 利用率暂无读数' : '计算峰值 · 拷贝 '+pct(copy);
+    const gpuBits = [];
+    if (copy != null) gpuBits.push('拷贝 ' + pct(copy));
+    if (hw.freq_mhz != null) gpuBits.push(hw.freq_mhz + ' MHz');
+    if (hw.power_w != null) gpuBits.push(hw.power_w.toFixed(0) + ' W');
+    el('gpuDetail').textContent = gpuBits.length ? gpuBits.join(' · ') : (compute == null ? 'GPU 利用率暂无读数' : '计算引擎峰值');
+
+    const hwBits = [];
+    if (hw.temp_pkg_c != null) hwBits.push('核心 ' + hw.temp_pkg_c.toFixed(0) + '°C');
+    if (hw.temp_vram_c != null) hwBits.push('显存 ' + hw.temp_vram_c.toFixed(0) + '°C');
+    if (hw.power_w != null) hwBits.push('功耗 ' + hw.power_w.toFixed(1) + (hw.power_cap_w ? '/' + hw.power_cap_w.toFixed(0) : '') + 'W');
+    if (hw.fan_rpm != null) hwBits.push('风扇 ' + hw.fan_rpm + ' RPM');
+    el('hwSummary').textContent = hwBits.join(' · ');
+
     el('ram').textContent = gib(m.memory.used_bytes);
-    el('ramDetail').textContent = '总量 '+gib(m.memory.total_bytes)+' · 进程 '+gib(m.memory.process_rss_bytes);
-    el('vram').textContent = m.gpu.allocated_bytes == null ? '—' : gib(m.gpu.allocated_bytes)+' / '+gib(m.gpu.total_bytes);
+    el('ramDetail').textContent = '总量 ' + gib(m.memory.total_bytes) + ' · 进程 ' + gib(m.memory.process_rss_bytes);
+    el('vram').textContent = m.gpu?.allocated_bytes == null ? '—' : gib(m.gpu.allocated_bytes) + ' / ' + gib(m.gpu.total_bytes);
+    const moePct = s.moe_total > 0 ? (100 * s.moe_hits / s.moe_total).toFixed(1) + '%' : '—';
+    el('vramDetail').textContent = s.vram_cache_slots
+      ? 'MoE 显存命中 ' + moePct + ' · ' + fmtInt(s.vram_cache_slots) + ' 专家槽'
+      : (ms.loaded ? '推理引擎分配 / 设备总量' : '已卸载');
+
+    if (s.max_ctx) {
+      el('ctxSummary').textContent = fmtInt(s.active_context_tokens) + ' / ' + fmtInt(s.max_ctx) + ' tokens';
+      meter('ctxBar', usage(s.active_context_tokens, s.max_ctx));
+    } else {
+      el('ctxSummary').textContent = '—';
+      meter('ctxBar', 0);
+    }
+    el('totReq').textContent = fmtInt(s.total_requests || 0);
+    el('prefixHit').textContent = s.total_prompt_tokens > 0
+      ? (100 * s.total_cached_tokens / s.total_prompt_tokens).toFixed(1) + '%' : '—';
+    el('totGen').textContent = fmtInt(s.total_completion_tokens || 0);
+
+    if (Array.isArray(s.slots)) {
+      el('slotList').innerHTML = s.slots.map(sl =>
+        '<div class="slotPill' + (sl.active ? ' active' : '') + '">' +
+          '<div class="slotHead"><span>槽位 #' + (sl.id + 1) + '</span><span>' + (sl.active ? '活跃' : (sl.tokens > 0 ? '热缓存' : '空闲')) + '</span></div>' +
+          '<div class="detail">' + fmtInt(sl.tokens) + ' tok · ' + sl.checkpoints + ' 检查点</div>' +
+        '</div>'
+      ).join('');
+    } else {
+      el('slotList').innerHTML = '';
+    }
+
     meter('cpuBar',m.cpu.host_percent); meter('gpuBar',compute);
     meter('ramBar',usage(m.memory.used_bytes,m.memory.total_bytes));
-    meter('vramBar',usage(m.gpu.allocated_bytes,m.gpu.total_bytes));
+    meter('vramBar',usage(m.gpu?.allocated_bytes,m.gpu?.total_bytes));
     const at = Date.now();
     history.push({at,cpu:m.cpu.host_percent,gpu:compute,copy});
     while (history[0]?.at < at-60000) history.shift();
     draw();
   } catch {
     el('state').textContent = '连接中断';
+    el('state').className = 'status off';
     showSpeed(null);
   } finally {
-    setTimeout(update,1000);
+    setTimeout(update, 1000);
   }
 }
-window.addEventListener('resize',draw);
+window.addEventListener('resize', draw);
+refreshModels();
+refreshRequests();
+setInterval(refreshRequests, 2000);
 update();
 </script>
 </body>

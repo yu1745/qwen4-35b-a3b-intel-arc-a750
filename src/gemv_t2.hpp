@@ -46,6 +46,9 @@ namespace qwen4::gpu { namespace fast {
 #ifndef GEMVT2_GS_Q6_K_2048
 #define GEMVT2_GS_Q6_K_2048 2
 #endif
+#ifndef GEMVT2_GS_Q4_K_2048
+#define GEMVT2_GS_Q4_K_2048 2
+#endif
 #ifndef GEMVT2_WG
 #define GEMVT2_WG 128
 #endif
@@ -208,6 +211,57 @@ struct Dec2Q6_K {
 
 // Adapter: run a plain NT = 1 decoder twice (used with -DGEMVT2_GENERIC to A/B
 // the vectorised decoders above against the naive NT = 2 path).
+
+// ---- Q4_K: 144 B.  v[0..7] = qs dwords, v[8..11] = header (d/dmin + 12B scales).
+//      Unpacks scales and nibble masks ONCE for both tokens (replaces Dec2Naive<DecQ4_K>
+//      used by NT=2 Q4_K lm_head). Bit-exact with DecQ4_K.
+struct Dec2Q4_K {
+    static constexpr int KBLK = 256, BLK_BYTES = 144, XBLK = 8, NLOAD = 12;
+    static inline void load(const uint8_t * blk, int q, uint32_t * v) {
+        static_for<8>([&](auto ac) { constexpr int a = decltype(ac)::value; v[a] = rd32(blk + 16 + 16 * a + 4 * q); });
+        const sycl::uint4 hdr = *reinterpret_cast<const sycl::uint4 *>(blk);
+        v[8] = hdr.x(); v[9] = hdr.y(); v[10] = hdr.z(); v[11] = hdr.w();
+    }
+    static inline void compute2(const uint32_t * v, const uint8_t *, int q,
+                                const BlockQ8_1 * x0, const BlockQ8_1 * x1, float out[2]) {
+        const float d = load_f16(v[8], 0), dmin = load_f16(v[8], 16);
+        const uint32_t s0 = v[9], s1 = v[10], s2 = v[11];
+        float a0 = 0.0f, a1 = 0.0f;
+        float mn0 = 0.0f, mn1 = 0.0f;
+        static_for<4>([&](auto gc) {
+            constexpr int g = decltype(gc)::value;
+            constexpr int jl = 2 * g, jh = jl + 1;
+            int scl, mnl, sch, mnh;
+            k4_scale_min<jl>(s0, s1, s2, scl, mnl);
+            k4_scale_min<jh>(s0, s1, s2, sch, mnh);
+            const float cl = d * static_cast<float>(scl);
+            const float ch = d * static_cast<float>(sch);
+            const uint32_t va0 = v[2 * g], va1 = v[2 * g + 1];
+            const int32_t qlo0 = static_cast<int32_t>(va0 & 0x0F0F0F0Fu);
+            const int32_t qhi0 = static_cast<int32_t>((va0 >> 4) & 0x0F0F0F0Fu);
+            const int32_t qlo1 = static_cast<int32_t>(va1 & 0x0F0F0F0Fu);
+            const int32_t qhi1 = static_cast<int32_t>((va1 >> 4) & 0x0F0F0F0Fu);
+
+            const int32_t il0 = dp4a_ss(qlo1, x0[jl].qs[4 + q], dp4a_ss(qlo0, x0[jl].qs[q], 0));
+            const int32_t ih0 = dp4a_ss(qhi1, x0[jh].qs[4 + q], dp4a_ss(qhi0, x0[jh].qs[q], 0));
+            const int32_t il1 = dp4a_ss(qlo1, x1[jl].qs[4 + q], dp4a_ss(qlo0, x1[jl].qs[q], 0));
+            const int32_t ih1 = dp4a_ss(qhi1, x1[jh].qs[4 + q], dp4a_ss(qhi0, x1[jh].qs[q], 0));
+
+            a0 += (cl * x0[jl].d) * static_cast<float>(il0) + (ch * x0[jh].d) * static_cast<float>(ih0);
+            a1 += (cl * x1[jl].d) * static_cast<float>(il1) + (ch * x1[jh].d) * static_cast<float>(ih1);
+            if (q == 0) {
+                mn0 += static_cast<float>(mnl) * x0[jl].s + static_cast<float>(mnh) * x0[jh].s;
+                mn1 += static_cast<float>(mnl) * x1[jl].s + static_cast<float>(mnh) * x1[jh].s;
+            }
+        });
+        if (q == 0) {
+            a0 -= dmin * mn0;
+            a1 -= dmin * mn1;
+        }
+        out[0] = a0; out[1] = a1;
+    }
+};
+
 template <class Dec>
 struct Dec2Naive {
     static constexpr int KBLK = Dec::KBLK, BLK_BYTES = Dec::BLK_BYTES, XBLK = Dec::XBLK, NLOAD = Dec::NLOAD;
@@ -223,7 +277,7 @@ template <GGMLType W> struct FastDec2 { using Dec = void; };
 template <> struct FastDec2<GGMLType::Q8_0> { using Dec = Dec2Q8_0; };
 template <> struct FastDec2<GGMLType::Q5_K> { using Dec = Dec2Q5_K; };
 template <> struct FastDec2<GGMLType::Q6_K> { using Dec = Dec2Q6_K; };
-template <> struct FastDec2<GGMLType::Q4_K> { using Dec = Dec2Naive<DecQ4_K>; };
+template <> struct FastDec2<GGMLType::Q4_K> { using Dec = Dec2Q4_K; };
 template <> struct FastDec2<GGMLType::IQ4_XS> { using Dec = Dec2Naive<DecIQ4_XS>; };
 #ifdef GEMVT2_GENERIC
 template <> struct FastDec2<GGMLType::Q8_0> { using Dec = Dec2Naive<DecQ8_0>; };
@@ -587,6 +641,11 @@ inline void launch_matmul_q8_1_t2_fast(sycl::queue & q, const uint8_t * w, int32
     } else if constexpr (W == GGMLType::Q5_K) {
         switch (n_in) {
             case 2048: launch_gemv_t2<Dec, 2048, GEMVT2_GS_Q5_K_2048, GEMVT2_WG>(q, w, n_out, x_q8, y); return;
+            default: break;
+        }
+    } else if constexpr (W == GGMLType::Q4_K) {
+        switch (n_in) {
+            case 2048: launch_gemv_t2<Dec, 2048, GEMVT2_GS_Q4_K_2048, GEMVT2_WG>(q, w, n_out, x_q8, y); return;
             default: break;
         }
     }

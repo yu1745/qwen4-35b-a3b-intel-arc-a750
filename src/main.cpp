@@ -108,7 +108,7 @@ int main(int argc, char ** argv) {
     std::string save_state_path;
     std::string load_state_path;
     std::string device_mode = "auto";
-    size_t vram_cache_mb = 4480;
+    size_t vram_cache_mb = 6144;
     bool use_profile = false;
     bool use_trace = false;
     std::string routing_dump_path;
@@ -387,13 +387,16 @@ int main(int argc, char ** argv) {
         if (mtp && !mtp_res.empty()) {
             prefill_capture.mtp_prev = mtp_residuals.data();
             prefill_capture.mtp_res = mtp_res.data();
+            prefill_capture.mtp_qsa = &mtp->mutable_qsa_state();
+            prefill_capture.mtp_pos = mtp->position();
         }
         run_forward(tokens.data() + off, chunk,
                     is_last_chunk ? logits.data() : nullptr,
                     (!dump_debug_dir.empty() && is_last_chunk) ? &dbg : nullptr,
                     mtp ? &prefill_capture : nullptr);
         if (mtp) {
-            if (prefill_capture.mtp_res_filled) mtp->forward_prefill(mtp_res.data(), chunk);
+            if (prefill_capture.mtp_qsa_filled) mtp->set_position(mtp->position() + chunk);
+            else if (prefill_capture.mtp_res_filled) mtp->forward_prefill(mtp_res.data(), chunk);
             else mtp->forward(tokens.data() + off, mtp_residuals.data(), chunk);
             carry_residual(chunk);
         }
@@ -724,6 +727,23 @@ int main(int argc, char ** argv) {
                      (unsigned long long)gs.promo_done, gs.promo_k);
         if (gs.verify_steps > 0) {
             const double nv = static_cast<double>(gs.verify_steps);
+            std::fprintf(stderr,
+                         "VERIFY-PRE: ple=%.3f promo=%.3f kv_sync=%.3f ms/step\n",
+                         gs.verify_pre_ple_ms / nv, gs.verify_pre_promo_ms / nv, gs.verify_pre_kv_ms / nv);
+            if (std::getenv("QWEN4_LAYER_TIMES") && gs.verify_layer_us[0] > 0.0) {
+                double gdn_sum = 0.0, qsa_sum = 0.0; int gdn_n = 0, qsa_n = 0;
+                std::fprintf(stderr, "VERIFY-LAYERTIMES us/step: pre=%.0f", gs.verify_layer_us[0] / nv);
+                for (int32_t i = 0; i < N_LAYERS; ++i) {
+                    const double v = gs.verify_layer_us[i + 1] / nv;
+                    std::fprintf(stderr, " L%d=%.0f", i, v);
+                    if (i < N_LAYERS - 1) {
+                        if (is_recr_layer(i + 1)) { gdn_sum += v; ++gdn_n; }
+                        else { qsa_sum += v; ++qsa_n; }
+                    }
+                }
+                std::fprintf(stderr, " | avg GDN=%.0f us (x%d) QSA=%.0f us (x%d)\n",
+                             gdn_n ? gdn_sum / gdn_n : 0.0, gdn_n, qsa_n ? qsa_sum / qsa_n : 0.0, qsa_n);
+            }
             std::fprintf(stderr,
                          "VERIFY: steps=%llu timeouts=%llu | per-step ms: pre=%.3f hostloop=%.3f tail=%.3f post=%.3f "
                          "(moe_host=%.3f qsa_host=%.3f) gpu-wait moe=%.3f qsa=%.3f\n",

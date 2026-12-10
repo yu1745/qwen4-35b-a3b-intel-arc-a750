@@ -40,6 +40,16 @@ inline constexpr size_t MTP_EXPERT_BYTES = MTP_GATE_BYTES + MTP_UP_BYTES + MTP_D
 static_assert(MTP_GATE_BYTES == 720896 && MTP_UP_BYTES == 720896 && MTP_DOWN_BYTES == 720896);
 static_assert(MTP_EXPERT_BYTES == 2162688);
 
+inline constexpr size_t Q4K_ROW_BYTES = 144;   // per 256 values (Q5_K without 32 B qh)
+inline constexpr size_t MTP_Q4_GATE_BYTES =
+    static_cast<size_t>(D_MODEL / 256) * Q4K_ROW_BYTES * D_FF_EXP;
+inline constexpr size_t MTP_Q4_UP_BYTES = MTP_Q4_GATE_BYTES;
+inline constexpr size_t MTP_Q4_DOWN_BYTES =
+    static_cast<size_t>(D_FF_EXP / 256) * Q4K_ROW_BYTES * D_MODEL;
+inline constexpr size_t MTP_Q4_EXPERT_BYTES = MTP_Q4_GATE_BYTES + MTP_Q4_UP_BYTES + MTP_Q4_DOWN_BYTES;
+static_assert(MTP_Q4_GATE_BYTES == 589824 && MTP_Q4_UP_BYTES == 589824 && MTP_Q4_DOWN_BYTES == 589824);
+static_assert(MTP_Q4_EXPERT_BYTES == 1769472);
+
 inline constexpr int ARGMAX_CHUNKS = 256;
 
 inline void launch_mtp_argmax(sycl::queue & q, const float * logits, TopKEntry * winners) {
@@ -138,6 +148,32 @@ inline float q5k_block_q8(const uint8_t * blk, const BlockQ8_1 * x, int lid) {
         sumi = dp4a_ss(static_cast<int32_t>(nib4 | hi4), xb.qs[4 * half + d4], sumi);
     });
     // Two lanes share sub-block j: each adds half of the min term.
+    return sycl::fma(d1 * xb.d, static_cast<float>(sumi), -0.5f * m1 * xb.s);
+}
+
+// One Q4_K block (144 B, no qh) against BlockQ8_1 activations, same 16-lane layout as q5k_block_q8.
+inline float q4k_block_q8(const uint8_t * blk, const BlockQ8_1 * x, int lid) {
+    const uint32_t dd = rd32(blk);
+    const float d    = load_f16(dd, 0);
+    const float dmin = load_f16(dd, 16);
+    const uint32_t s0 = rd32(blk + 4), s1 = rd32(blk + 8), s2 = rd32(blk + 12);
+    const int j    = lid >> 1;
+    const int half = lid & 1;
+    const bool hi_nib = (j & 1) != 0;
+    int sc, mn;
+    q5k_scale_min(j, s0, s1, s2, sc, mn);
+    const float d1 = d * static_cast<float>(sc);
+    const float m1 = dmin * static_cast<float>(mn);
+    const uint8_t * ql = blk + 16 + (j >> 1) * 32;
+    const BlockQ8_1 & xb = x[j];
+    int32_t sumi = 0;
+    static_for<4>([&](auto dc) {
+        constexpr int d4 = decltype(dc)::value;
+        const int l0 = 16 * half + 4 * d4;
+        const uint32_t qb = rd32(ql + l0);
+        const uint32_t nib4 = hi_nib ? ((qb >> 4) & 0x0F0F0F0Fu) : (qb & 0x0F0F0F0Fu);
+        sumi = dp4a_ss(static_cast<int32_t>(nib4), xb.qs[4 * half + d4], sumi);
+    });
     return sycl::fma(d1 * xb.d, static_cast<float>(sumi), -0.5f * m1 * xb.s);
 }
 
@@ -880,4 +916,142 @@ inline void launch_mtp_shexp_hit_down_q5_k(
     });
 }
 
+
+
+// Q4_K routed-expert variants (shared expert remains Q5_K in dense pool):
+// saves 96 MiB VRAM across all 256 preloaded draft experts (+59 trunk MoE cache slots).
+inline void launch_mtp_shexp_hit_gate_up_q4_k(
+        sycl::queue & q,
+        const uint8_t * shexp_gate_w,
+        const uint8_t * shexp_up_w,
+        const DeviceHitPlan * plan,
+        const BlockQ8_1 * x_q8,
+        BlockQ8_1 * shexp_hid_q8_out,
+        BlockQ8_1 * hit_hid_q8_out) {
+    constexpr int WG = 512;
+    constexpr int SGS = WG / SG_SIZE;
+    constexpr int WGS_PER_EXP = D_FF_EXP / SGS;
+    constexpr int WGS_PER_TOKEN = (1 + N_EXPERTS_USED) * WGS_PER_EXP;
+    constexpr int NB_ROW = D_MODEL / 256;
+    constexpr size_t Q5_ROW_BYTES = NB_ROW * Q5K_ROW_BYTES;
+    constexpr size_t Q4_ROW_BYTES = NB_ROW * Q4K_ROW_BYTES;
+    q.submit([&](sycl::handler & h) {
+        sycl::local_accessor<BlockQ8_1, 1> slm_x(sycl::range<1>(D_MODEL / 32), h);
+        sycl::local_accessor<float, 1>     slm_hid(sycl::range<1>(SGS), h);
+        h.parallel_for(
+            sycl::nd_range<1>(static_cast<size_t>(WGS_PER_TOKEN) * WG, WG),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+                auto sg = item.get_sub_group();
+                const int wg_id  = static_cast<int>(item.get_group(0));
+                const int wg_grp = wg_id / WGS_PER_EXP;
+                if (wg_grp > 0 && (wg_grp - 1) >= plan->hit_count) return;
+                const int wg_blk = wg_id % WGS_PER_EXP;
+                const int tid    = static_cast<int>(item.get_local_id(0));
+                const int sg_id  = tid / SG_SIZE;
+                const int lid    = static_cast<int>(sg.get_local_id()[0]);
+                auto slm_x_ptr   = slm_x.template get_multi_ptr<sycl::access::decorated::no>().get();
+                if (tid < (D_MODEL / 32)) slm_x_ptr[tid] = x_q8[tid];
+                sycl::group_barrier(item.get_group());
+
+                const int32_t r = wg_blk * SGS + sg_id;
+                float g = 0.0f, u = 0.0f;
+                if (wg_grp == 0) {
+                    const size_t off = static_cast<size_t>(r) * Q5_ROW_BYTES;
+                    static_for<NB_ROW>([&](auto bc) {
+                        constexpr int b = decltype(bc)::value;
+                        const size_t boff = off + static_cast<size_t>(b) * Q5K_ROW_BYTES;
+                        const BlockQ8_1 * xb = slm_x_ptr + static_cast<size_t>(b) * 8;
+                        g = sycl::fma(1.0f, q5k_block_q8(shexp_gate_w + boff, xb, lid), g);
+                        u = sycl::fma(1.0f, q5k_block_q8(shexp_up_w + boff,   xb, lid), u);
+                    });
+                } else {
+                    const int k = wg_grp - 1;
+                    const size_t off = static_cast<size_t>(r) * Q4_ROW_BYTES;
+                    static_for<NB_ROW>([&](auto bc) {
+                        constexpr int b = decltype(bc)::value;
+                        const size_t boff = off + static_cast<size_t>(b) * Q4K_ROW_BYTES;
+                        const BlockQ8_1 * xb = slm_x_ptr + static_cast<size_t>(b) * 8;
+                        g = sycl::fma(1.0f, q4k_block_q8(plan->gate_ptrs[k] + boff, xb, lid), g);
+                        u = sycl::fma(1.0f, q4k_block_q8(plan->up_ptrs[k] + boff,   xb, lid), u);
+                    });
+                }
+                const float rg = sycl::reduce_over_group(sg, g, sycl::plus<float>());
+                const float ru = sycl::reduce_over_group(sg, u, sycl::plus<float>());
+                if (lid == 0) slm_hid[sg_id] = silu_dev(rg) * ru;
+                sycl::group_barrier(item.get_group());
+                if (sg_id == 0) {
+                    BlockQ8_1 * dst_blk = (wg_grp == 0)
+                        ? (shexp_hid_q8_out + wg_blk)
+                        : (hit_hid_q8_out + (wg_grp - 1) * WGS_PER_EXP + wg_blk);
+                    quantize_block_q8_1_sg16(sg, lid, slm_hid[lid * 2], slm_hid[lid * 2 + 1], dst_blk);
+                }
+            });
+    });
+}
+
+inline void launch_mtp_shexp_hit_down_q4_k(
+        sycl::queue & q,
+        const uint8_t * shexp_down_w,
+        const BlockQ8_1 * shexp_hid_q8,
+        const float * gate_logit_ptr,
+        const DeviceHitPlan * plan,
+        const BlockQ8_1 * hit_hid_q8,
+        float * block_out) {
+    constexpr int SPLIT_K = 2;
+    constexpr int PAIRS_PER_WG = SGS_PER_WG / SPLIT_K;
+    constexpr int BLKS_PER_EXP = D_FF_EXP / 32;
+    constexpr int NB_HID = D_FF_EXP / 256;
+    constexpr size_t Q5_DOWN_ROW_BYTES = NB_HID * Q5K_ROW_BYTES;
+    constexpr size_t Q4_DOWN_ROW_BYTES = NB_HID * Q4K_ROW_BYTES;
+    const size_t n_wgs = static_cast<size_t>(D_MODEL / (PAIRS_PER_WG * 2));
+    q.submit([&](sycl::handler & h) {
+        sycl::local_accessor<float, 1> slm(sycl::range<1>(PAIRS_PER_WG * 2 * SPLIT_K), h);
+        h.parallel_for(
+            sycl::nd_range<1>(n_wgs * WG_SIZE, WG_SIZE),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+                auto sg = item.get_sub_group();
+                const int sg_in_wg = static_cast<int>(item.get_local_id(0)) / SG_SIZE;
+                const int lid      = static_cast<int>(sg.get_local_id()[0]);
+                const int wg_id    = static_cast<int>(item.get_group(0));
+                const int local_p  = sg_in_wg / SPLIT_K;
+                const int k_split  = sg_in_wg & 1;
+                const int32_t r0   = wg_id * (PAIRS_PER_WG * 2) + local_p * 2;
+
+                const BlockQ8_1 * hx_sh = shexp_hid_q8 + static_cast<size_t>(k_split) * 8;
+                float sa0 = q5k_block_q8(shexp_down_w + static_cast<size_t>(r0) * Q5_DOWN_ROW_BYTES
+                                             + static_cast<size_t>(k_split) * Q5K_ROW_BYTES, hx_sh, lid);
+                float sa1 = q5k_block_q8(shexp_down_w + static_cast<size_t>(r0 + 1) * Q5_DOWN_ROW_BYTES
+                                             + static_cast<size_t>(k_split) * Q5K_ROW_BYTES, hx_sh, lid);
+                const float sg_w = sigmoid_dev(gate_logit_ptr[0]);
+                float tot0 = sg_w * sa0;
+                float tot1 = sg_w * sa1;
+
+                const int hit_cnt = plan->hit_count;
+                for (int k = 0; k < hit_cnt; ++k) {
+                    const uint8_t * dp = plan->down_ptrs[k] + static_cast<size_t>(r0) * Q4_DOWN_ROW_BYTES
+                                       + static_cast<size_t>(k_split) * Q4K_ROW_BYTES;
+                    const BlockQ8_1 * hx = hit_hid_q8 + (static_cast<size_t>(k) * BLKS_PER_EXP)
+                                         + static_cast<size_t>(k_split) * 8;
+                    const float ea0 = q4k_block_q8(dp, hx, lid);
+                    const float ea1 = q4k_block_q8(dp + Q4_DOWN_ROW_BYTES, hx, lid);
+                    const float wk = plan->weights[k];
+                    tot0 = sycl::fma(wk, ea0, tot0);
+                    tot1 = sycl::fma(wk, ea1, tot1);
+                }
+
+                const float s0 = sycl::reduce_over_group(sg, tot0, sycl::plus<float>());
+                const float s1 = sycl::reduce_over_group(sg, tot1, sycl::plus<float>());
+                if (lid == 0) {
+                    slm[(local_p * 2 + 0) * SPLIT_K + k_split] = s0;
+                    slm[(local_p * 2 + 1) * SPLIT_K + k_split] = s1;
+                }
+                sycl::group_barrier(item.get_group());
+                if (k_split == 0 && lid == 0) {
+                    const float y0 = slm[(local_p * 2 + 0) * SPLIT_K + 0] + slm[(local_p * 2 + 0) * SPLIT_K + 1];
+                    const float y1 = slm[(local_p * 2 + 1) * SPLIT_K + 0] + slm[(local_p * 2 + 1) * SPLIT_K + 1];
+                    *reinterpret_cast<sycl::float2 *>(block_out + r0) = sycl::float2(y0, y1);
+                }
+            });
+    });
+}
 } // namespace qwen4::gpu::mtp

@@ -3,6 +3,7 @@
 #include "gguf_loader.hpp"
 #include "model.hpp"
 #include "state.hpp"
+#include "vision_encoder.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -17,7 +18,7 @@ struct GpuOptions {
     // QSA K/V rows per trunk layer in VRAM, limited by max_ctx and the 32K stage cap.
     // Sparse GPU decode reads the remaining rows from pinned host pages.
     int32_t qsa_ctx = DEFAULT_QSA_CTX;
-    size_t vram_cache_mb = 4480;
+    size_t vram_cache_mb = 6144;
     bool profile = false;
     // Device-timestamp timeline (event profiling on barrier markers, no extra syncs).
     bool trace = false;
@@ -119,12 +120,31 @@ struct GpuStats {
     double verify_qsa_host_ms = 0.0;
     double verify_wait_moe_ms = 0.0;
     double verify_wait_qsa_ms = 0.0;
+    double verify_layer_us[64] = {};
+    double verify_pre_ple_ms = 0.0;
+    double verify_pre_promo_ms = 0.0;
+    double verify_pre_kv_ms = 0.0;
     // QWEN4_QSA_SELFCHECK=1: GPU sparse attention of the verification step against the CPU.
     uint64_t verify_qsa_selfcheck_n = 0;
     double verify_qsa_selfcheck_maxdiff = 0.0;
     double verify_qsa_selfcheck_scale = 0.0;
     uint32_t bridge_errors = 0;
     double bridge_busy_ms = 0.0;
+    // Full-pipeline transfer & memory telemetry (always-on, zero-sync scalar counters)
+    uint64_t h2d_bytes = 0;
+    uint64_t d2h_bytes = 0;
+    double h2d_ms = 0.0;
+    double d2h_ms = 0.0;
+    uint64_t pf_stream_experts = 0;
+    uint64_t pf_stream_bytes = 0;
+    double pf_stream_ms = 0.0;
+    double pf_cpu_moe_ms = 0.0;
+    double head_alias_restore_ms = 0.0;
+    size_t pinned_host_bytes = 0;
+    int32_t kv_grow_pages = 0;
+    int32_t kv_grow_max_pages = 0;
+    int32_t kv_host_pages = 0;
+    int32_t last_ubatch = 0;
 };
 
 class Qwen4GpuEngine {
@@ -142,6 +162,10 @@ public:
     void reset_state(Qwen4State & host_state);
     Qwen4PrefixState save_prefix(const Qwen4State & host_state);
     void restore_prefix(Qwen4State & host_state, const Qwen4PrefixState & prefix);
+    void save_pooled_k(const Qwen4State & host_state,
+                       std::array<std::vector<uint16_t>, N_QSA_LAYERS> & out);
+    void restore_pooled_k(const Qwen4State & host_state,
+                          const std::array<std::vector<uint16_t>, N_QSA_LAYERS> & in);
     // Debug snapshots of the trunk after a prompt: device recurrent state, pooled indexer keys,
     // raw tail keys, the host KV cache and the expert-cache residency. Loading one replaces
     // the prompt prefill when iterating on decode.
@@ -167,13 +191,25 @@ public:
     // Pass nullptr immediately after verification to reuse its residuals on the device.
     // Returns a proposal id, -1 on failure, or -2 if the step would exceed max_ctx.
     int32_t mtp_draft_step(const int32_t * tokens, const float * residuals,
-                           int32_t n_tokens);
+                           int32_t n_tokens, float * draft_logits_out = nullptr);
 
     GpuStats stats() const;
     std::string device_name() const;
     std::string pci_address() const;
     uint64_t device_memory_bytes() const;
     void reset_stats();
+
+    // Multimodal 3D interleaved M-RoPE table ([n_cells][3] = {t, h, w}) & decode delta.
+    // nullptr / 0 restores exact 1D text-only fast path with zero overhead.
+    void set_mrope(const int32_t * host_pos_thw, int32_t n_cells, int32_t delta);
+    void clear_mrope();
+
+    // Run VisionEncoder on GPU borrowing d_output alias VRAM (0 persistent VRAM, 0 MoE cache eviction).
+    bool encode_vision(const VisionEncoder & enc,
+                       const ProcessedMedia & media,
+                       std::vector<float> & out_embeds,
+                       VisionEncodeStats & vstats,
+                       std::string & err);
 
 private:
     struct Impl;

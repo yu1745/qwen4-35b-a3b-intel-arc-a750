@@ -75,6 +75,10 @@ inline constexpr int32_t PLE_CONV_DIL      = 3;
 inline constexpr int32_t PLE_CONV_HIST     = (PLE_CONV_K - 1) * PLE_CONV_DIL; // 9
 inline constexpr int32_t PLE_EOS_ID        = 248044;
 inline constexpr int32_t PLE_IMG_ID        = 248056;
+inline constexpr int32_t VISION_START_ID   = 248053;
+inline constexpr int32_t VISION_END_ID     = 248054;
+inline constexpr int32_t IMAGE_PAD_ID      = 248056;
+inline constexpr int32_t VIDEO_PAD_ID      = 248057;
 
 // QSA Offload KV paging
 inline constexpr int32_t DEFAULT_MAX_CTX   = 262144; // 256K

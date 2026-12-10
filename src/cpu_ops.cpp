@@ -4,7 +4,17 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <utility>
+#include <vector>
+#ifdef __linux__
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <unistd.h>
+#endif
 #include <immintrin.h>
 #include <numeric>
 #include <omp.h>
@@ -297,6 +307,10 @@ void ple_hash_and_gather(
     const int64_t eos = pm.eos_token_id;
     const size_t row_bytes = (static_cast<size_t>(PLE_HEAD_DIM) / 32) * sizeof(BlockIQ4_NL); // 72 bytes
     const uint8_t * table = weights.per_layer_token_embd.data;
+    constexpr int64_t kTotalHeads = (PLE_NGRAM - 1) * PLE_HEADS_PER_NG;
+
+    thread_local std::vector<uint64_t> row_ids;
+    row_ids.resize(static_cast<size_t>(n_tokens * kTotalHeads));
 
     for (int64_t t = 0; t < n_tokens; ++t) {
         int64_t ctx[PLE_NGRAM]{};
@@ -318,8 +332,7 @@ void ple_hash_and_gather(
                 ctx[s] = pred;
             }
         }
-
-        float * dst_tok = ple_emb_out + t * PLE_EMB_DIM;
+        uint64_t * dst_ids = row_ids.data() + static_cast<size_t>(t * kTotalHeads);
         for (int64_t n = 2; n <= PLE_NGRAM; ++n) {
             uint64_t mixed = static_cast<uint64_t>(ctx[0]) * pm.multipliers[0];
             for (int64_t j = 1; j < n; ++j) {
@@ -328,9 +341,78 @@ void ple_hash_and_gather(
             const int64_t base = (n - 2) * PLE_HEADS_PER_NG;
             for (int64_t g = 0; g < PLE_HEADS_PER_NG; ++g) {
                 const int64_t h_i = base + g;
-                const uint64_t row = (mixed % pm.head_vocab_sizes[h_i]) + pm.head_offsets[h_i];
-                dequantize_row(GGMLType::IQ4_NL, table + row * row_bytes, dst_tok + h_i * PLE_HEAD_DIM, PLE_HEAD_DIM);
+                dst_ids[h_i] = (mixed % pm.head_vocab_sizes[h_i]) + pm.head_offsets[h_i];
             }
+        }
+    }
+
+#ifdef __linux__
+    static const bool ple_prefetch_on = (std::getenv("QWEN4_NO_PLE_PREFETCH") == nullptr);
+    if (ple_prefetch_on && n_tokens > 0 && table) {
+        static const size_t page_size = []() -> size_t {
+            const long p = ::sysconf(_SC_PAGESIZE);
+            return (p > 0 && (p & (p - 1)) == 0) ? static_cast<size_t>(p) : size_t{4096};
+        }();
+        const uintptr_t page_mask = static_cast<uintptr_t>(page_size - 1);
+        thread_local std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
+        ranges.clear();
+        ranges.reserve(row_ids.size());
+        for (uint64_t row : row_ids) {
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(table + row * row_bytes);
+            const uintptr_t start = addr & ~page_mask;
+            const uintptr_t end = (addr + row_bytes + page_mask) & ~page_mask;
+            if (end > start) ranges.emplace_back(start, end);
+        }
+        if (!ranges.empty()) {
+            std::sort(ranges.begin(), ranges.end());
+            thread_local std::vector<struct iovec> iovs;
+            iovs.clear();
+            iovs.reserve(ranges.size());
+            uintptr_t cur_s = ranges[0].first, cur_e = ranges[0].second;
+            for (size_t i = 1; i < ranges.size(); ++i) {
+                if (ranges[i].first <= cur_e) {
+                    if (ranges[i].second > cur_e) cur_e = ranges[i].second;
+                } else {
+                    iovs.push_back({reinterpret_cast<void *>(cur_s), static_cast<size_t>(cur_e - cur_s)});
+                    cur_s = ranges[i].first;
+                    cur_e = ranges[i].second;
+                }
+            }
+            iovs.push_back({reinterpret_cast<void *>(cur_s), static_cast<size_t>(cur_e - cur_s)});
+#if defined(SYS_process_madvise) && defined(SYS_pidfd_open)
+            static const int self_pidfd = static_cast<int>(::syscall(SYS_pidfd_open, ::getpid(), 0u));
+            static bool use_proc_madvise = (self_pidfd >= 0);
+            if (use_proc_madvise) {
+                constexpr size_t kMaxIov = 1024;
+                for (size_t i = 0; i < iovs.size(); i += kMaxIov) {
+                    const size_t cnt = std::min(kMaxIov, iovs.size() - i);
+                    const long rc = ::syscall(SYS_process_madvise, self_pidfd, iovs.data() + i, cnt, MADV_WILLNEED, 0u);
+                    if (rc < 0) {
+                        use_proc_madvise = false;
+                        for (size_t j = i; j < iovs.size(); ++j) {
+                            ::madvise(iovs[j].iov_base, iovs[j].iov_len, MADV_WILLNEED);
+                        }
+                        break;
+                    }
+                }
+            } else
+#endif
+            {
+                for (const auto & v : iovs) {
+                    ::madvise(v.iov_base, v.iov_len, MADV_WILLNEED);
+                }
+            }
+        }
+    }
+#endif
+
+    const uint64_t * const row_ids_ptr = row_ids.data();
+#pragma omp parallel for schedule(static) if(n_tokens >= 32)
+    for (int64_t t = 0; t < n_tokens; ++t) {
+        float * dst_tok = ple_emb_out + t * PLE_EMB_DIM;
+        const uint64_t * src_ids = row_ids_ptr + static_cast<size_t>(t * kTotalHeads);
+        for (int64_t h_i = 0; h_i < kTotalHeads; ++h_i) {
+            dequantize_row(GGMLType::IQ4_NL, table + src_ids[h_i] * row_bytes, dst_tok + h_i * PLE_HEAD_DIM, PLE_HEAD_DIM);
         }
     }
 

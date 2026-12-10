@@ -42,11 +42,21 @@ inline void launch_qsa_kv_fanout_t2(
         uint16_t * k_step,         // [2][2][N_KV_HEADS * HEAD_DIM]: token, then K row / V row
         uint16_t * v_step,
         const int32_t * pos_dev,
-        int32_t stage_rows = 0x7fffffff) {
+        int32_t stage_rows = 0x7fffffff,
+        const uint16_t * const * k_pages = nullptr,
+        const uint16_t * const * v_pages = nullptr,
+        const int32_t * vram_rows_dev = nullptr,
+        bool i8_pages = false,
+        bool v4_pages = false) {
     constexpr int ROW = N_KV_HEADS * HEAD_DIM; // 512 halves = 1024 B
+    constexpr int I8_HEAD_BYTES = HEAD_DIM + (HEAD_DIM / 32) * 2;       // 272 B
+    constexpr int I8_ROW_BYTES  = N_KV_HEADS * I8_HEAD_BYTES;           // 544 B
+    constexpr int V4_HEAD_BYTES = (HEAD_DIM / 2) + (HEAD_DIM / 32) * 2; // 144 B
+    constexpr int V4_ROW_BYTES  = N_KV_HEADS * V4_HEAD_BYTES;           // 288 B
     q.parallel_for(
         sycl::nd_range<1>(2 * WG_SIZE, WG_SIZE),
-        [=](sycl::nd_item<1> item) {
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+            auto sg = item.get_sub_group();
             const int32_t t   = static_cast<int32_t>(item.get_group(0));
             const int32_t pos = pos_dev[t];
             const int tid = static_cast<int>(item.get_local_id(0));
@@ -64,6 +74,67 @@ inline void launch_qsa_kv_fanout_t2(
                 }
                 if (k_step) reinterpret_cast<sycl::uint4 *>(k_step + sbase)[i / 8] = kv;
                 if (v_step) reinterpret_cast<sycl::uint4 *>(v_step + sbase)[i / 8] = vv;
+            }
+            if (!write_stage && k_pages && v_pages && vram_rows_dev && pos < *vram_rows_dev) {
+                const int32_t pg  = pos / KV_PAGE_TOKENS;
+                const int32_t off = pos % KV_PAGE_TOKENS;
+                uint8_t * kp = reinterpret_cast<uint8_t *>(const_cast<uint16_t *>(k_pages[pg]));
+                uint8_t * vp = reinterpret_cast<uint8_t *>(const_cast<uint16_t *>(v_pages[pg]));
+                if (kp && vp) {
+                    if (i8_pages) {
+                        // WG_SIZE = 128 = 8 subgroups = HEAD_DIM/32 groups; loop over N_KV_HEADS.
+                        const int g   = tid / SG_SIZE; // 0..7
+                        const int lid = static_cast<int>(sg.get_local_id()[0]); // 0..15
+                        auto quant_one = [&](const uint16_t * src_row, uint8_t * page_base, int h) {
+                            const uint16_t * sh = src_row + h * HEAD_DIM + g * 32;
+                            const float v0 = static_cast<float>(sycl::bit_cast<sycl::half>(sh[lid]));
+                            const float v1 = static_cast<float>(sycl::bit_cast<sycl::half>(sh[lid + 16]));
+                            const float amax = sycl::reduce_over_group(
+                                sg, sycl::fmax(sycl::fabs(v0), sycl::fabs(v1)), sycl::maximum<float>());
+                            const float sc  = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+                            const float inv = sc > 0.0f ? (127.0f / amax) : 0.0f;
+                            uint8_t * dh = page_base + static_cast<size_t>(off) * I8_ROW_BYTES + h * I8_HEAD_BYTES;
+                            int8_t * dq = reinterpret_cast<int8_t *>(dh) + g * 32;
+                            const int q0 = sycl::clamp(static_cast<int>(sycl::rint(v0 * inv)), -127, 127);
+                            const int q1 = sycl::clamp(static_cast<int>(sycl::rint(v1 * inv)), -127, 127);
+                            dq[lid]      = static_cast<int8_t>(q0);
+                            dq[lid + 16] = static_cast<int8_t>(q1);
+                            if (lid == 0) {
+                                reinterpret_cast<uint16_t *>(dh + HEAD_DIM)[g] =
+                                    sycl::bit_cast<uint16_t>(static_cast<sycl::half>(sc));
+                            }
+                        };
+                        auto quant_v4 = [&](const uint16_t * src_row, uint8_t * page_base, int h) {
+                            const uint16_t * sh = src_row + h * HEAD_DIM + g * 32;
+                            const float v0 = static_cast<float>(sycl::bit_cast<sycl::half>(sh[lid * 2 + 0]));
+                            const float v1 = static_cast<float>(sycl::bit_cast<sycl::half>(sh[lid * 2 + 1]));
+                            const float amax = sycl::reduce_over_group(
+                                sg, sycl::fmax(sycl::fabs(v0), sycl::fabs(v1)), sycl::maximum<float>());
+                            const float sc  = amax > 0.0f ? (amax / 7.0f) : 0.0f;
+                            const float inv = sc > 0.0f ? (7.0f / amax) : 0.0f;
+                            uint8_t * dh = page_base + static_cast<size_t>(off) * V4_ROW_BYTES + h * V4_HEAD_BYTES;
+                            const int q0 = sycl::clamp(static_cast<int>(sycl::rint(v0 * inv)), -7, 7) + 8;
+                            const int q1 = sycl::clamp(static_cast<int>(sycl::rint(v1 * inv)), -7, 7) + 8;
+                            dh[g * 16 + lid] = static_cast<uint8_t>((q0 & 0x0Fu) | ((q1 & 0x0Fu) << 4));
+                            if (lid == 0) {
+                                reinterpret_cast<uint16_t *>(dh + (HEAD_DIM / 2))[g] =
+                                    sycl::bit_cast<uint16_t>(static_cast<sycl::half>(sc));
+                            }
+                        };
+                        for (int h = 0; h < N_KV_HEADS; ++h) {
+                            quant_one(ks, kp, h);
+                            if (v4_pages) quant_v4(vs, vp, h);
+                            else quant_one(vs, vp, h);
+                        }
+                    } else {
+                        uint16_t * kd = reinterpret_cast<uint16_t *>(kp) + static_cast<size_t>(off) * ROW;
+                        uint16_t * vd = reinterpret_cast<uint16_t *>(vp) + static_cast<size_t>(off) * ROW;
+                        for (int i = tid * 8; i < ROW; i += WG_SIZE * 8) {
+                            reinterpret_cast<sycl::uint4 *>(kd)[i / 8] = reinterpret_cast<const sycl::uint4 *>(ks)[i / 8];
+                            reinterpret_cast<sycl::uint4 *>(vd)[i / 8] = reinterpret_cast<const sycl::uint4 *>(vs)[i / 8];
+                        }
+                    }
+                }
             }
         });
 }

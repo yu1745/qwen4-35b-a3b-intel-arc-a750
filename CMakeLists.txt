@@ -29,11 +29,12 @@ add_library(qwen4_core STATIC
     src/mtp.cpp
     src/moe_bridge.cpp
     src/tokenizer.cpp
+    src/media_processor.cpp
     third_party/llama.cpp/src/unicode.cpp
     third_party/llama.cpp/src/unicode-data.cpp
 )
 target_include_directories(qwen4_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_include_directories(qwen4_core PRIVATE third_party/llama.cpp/src)
+target_include_directories(qwen4_core PRIVATE third_party/llama.cpp/src third_party/llama.cpp/vendor)
 target_compile_options(qwen4_core PRIVATE ${ENGINE_COMPILE_FLAGS})
 target_link_libraries(qwen4_core PUBLIC OpenMP::OpenMP_CXX pthread m)
 
@@ -41,6 +42,7 @@ add_executable(qwen4_engine src/main.cpp)
 add_executable(qwen4_server
     src/chat_tool_protocol.cpp
     src/resource_monitor.cpp
+    src/request_store.cpp
     src/server.cpp
     src/serve_session.cpp
     third_party/llama.cpp/vendor/cpp-httplib/httplib.cpp
@@ -89,10 +91,24 @@ if(QWEN4_ENABLE_SYCL)
     endforeach()
     list(REMOVE_DUPLICATES SYCL_AOT_LINK_FLAGS)
 
-    add_library(qwen4_gpu OBJECT src/gpu_backend.cpp)
-    target_include_directories(qwen4_gpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    file(GLOB QWEN4_MKL_INC_DIRS LIST_DIRECTORIES true "${QWEN4_ONEAPI_ROOT}/mkl/*/include")
+    file(GLOB QWEN4_MKL_LIB_DIRS LIST_DIRECTORIES true "${QWEN4_ONEAPI_ROOT}/mkl/*/lib")
+    find_library(QWEN4_MKL_SYCL_BLAS NAMES mkl_sycl_blas HINTS ${QWEN4_MKL_LIB_DIRS})
+    find_library(QWEN4_MKL_INTEL_LP64 NAMES mkl_intel_lp64 HINTS ${QWEN4_MKL_LIB_DIRS})
+    find_library(QWEN4_MKL_SEQ NAMES mkl_sequential HINTS ${QWEN4_MKL_LIB_DIRS})
+    find_library(QWEN4_MKL_CORE NAMES mkl_core HINTS ${QWEN4_MKL_LIB_DIRS})
+    set(QWEN4_MKL_LIBS "")
+    if(QWEN4_MKL_SYCL_BLAS AND QWEN4_MKL_INTEL_LP64 AND QWEN4_MKL_SEQ AND QWEN4_MKL_CORE)
+        list(APPEND QWEN4_MKL_LIBS ${QWEN4_MKL_SYCL_BLAS} ${QWEN4_MKL_INTEL_LP64} ${QWEN4_MKL_SEQ} ${QWEN4_MKL_CORE})
+        get_filename_component(QWEN4_MKL_LIBDIR "${QWEN4_MKL_SYCL_BLAS}" DIRECTORY)
+        list(APPEND SYCL_AOT_LINK_FLAGS "-Wl,-rpath,${QWEN4_MKL_LIBDIR}")
+    endif()
+
+    add_library(qwen4_gpu OBJECT src/gpu_backend.cpp src/vision_encoder.cpp)
+    target_compile_definitions(qwen4_gpu PRIVATE QWEN4_ENABLE_SYCL)
+    target_include_directories(qwen4_gpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${QWEN4_MKL_INC_DIRS})
     target_compile_options(qwen4_gpu PRIVATE ${ENGINE_COMPILE_FLAGS} ${SYCL_AOT_COMP_FLAGS})
-    target_link_libraries(qwen4_gpu PUBLIC qwen4_core)
+    target_link_libraries(qwen4_gpu PUBLIC qwen4_core ze_loader ${QWEN4_MKL_LIBS})
 
     foreach(QWEN4_APP IN ITEMS qwen4_engine qwen4_server)
         target_compile_definitions(${QWEN4_APP} PRIVATE QWEN4_ENABLE_SYCL)
@@ -104,6 +120,8 @@ if(QWEN4_ENABLE_SYCL)
     target_compile_options(test_gpu_kernels PRIVATE ${ENGINE_COMPILE_FLAGS} ${SYCL_AOT_COMP_FLAGS})
     target_link_libraries(test_gpu_kernels PRIVATE qwen4_core ${QWEN4_SYCL_RUNTIME_LIBS})
     target_link_options(test_gpu_kernels PRIVATE ${SYCL_AOT_LINK_FLAGS} "-Wl,-rpath,${QWEN4_COMPILER_ROOT}/lib")
+else()
+    target_sources(qwen4_core PRIVATE src/vision_encoder.cpp)
 endif()
 
 set(GGML_NATIVE OFF CACHE BOOL "Optimize the ggml reference library for the build machine")

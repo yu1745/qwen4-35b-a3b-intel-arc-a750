@@ -680,4 +680,389 @@ inline void launch_shexp_and_moe_hit_gate_up_q8_t1_fast(
     });
 }
 
+
+// ============================================================================
+// 3. True 2-token (verify2 / NT=2) weight-sharing MoE hit kernels
+//    Reads shared expert weights AND overlapping routed expert weights ONCE
+//    for both tokens (bit-exact with NT=2 independent launches).
+// ============================================================================
+inline void rowpair_q8_0_t2(const uint8_t * r0, const uint8_t * r1,
+                            const BlockQ8_1 * x0, const BlockQ8_1 * x1,
+                            int lid,
+                            float & a00, float & a01,
+                            float & a10, float & a11) {
+    constexpr int NB4 = (D_MODEL / 32) >> 2; // 16
+    const int blk_in_sg = lid >> 2;
+    const int q_pair    = lid & 3;
+    float acc00 = 0.0f, acc01 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;
+    for (int b4 = 0; b4 < NB4; ++b4) {
+        const int b = b4 * 4 + blk_in_sg;
+        const BlockQ8_1 & xb0 = x0[b];
+        const BlockQ8_1 & xb1 = x1[b];
+        const int32_t x0q0 = xb0.qs[q_pair * 2 + 0], x0q1 = xb0.qs[q_pair * 2 + 1];
+        const int32_t x1q0 = xb1.qs[q_pair * 2 + 0], x1q1 = xb1.qs[q_pair * 2 + 1];
+        const float   x0d  = xb0.d, x1d = xb1.d;
+
+        const uint8_t * p0 = r0 + static_cast<size_t>(b) * 36;
+        const float   w0d  = f16u(rd32(p0), 0);
+        const int32_t w0q0 = static_cast<int32_t>(rd32(p0 + 4 + q_pair * 8));
+        const int32_t w0q1 = static_cast<int32_t>(rd32(p0 + 8 + q_pair * 8));
+        acc00 = sycl::fma(w0d * x0d, static_cast<float>(dp4a(w0q1, x0q1, dp4a(w0q0, x0q0, 0))), acc00);
+        acc10 = sycl::fma(w0d * x1d, static_cast<float>(dp4a(w0q1, x1q1, dp4a(w0q0, x1q0, 0))), acc10);
+
+        const uint8_t * p1 = r1 + static_cast<size_t>(b) * 36;
+        const float   w1d  = f16u(rd32(p1), 0);
+        const int32_t w1q0 = static_cast<int32_t>(rd32(p1 + 4 + q_pair * 8));
+        const int32_t w1q1 = static_cast<int32_t>(rd32(p1 + 8 + q_pair * 8));
+        acc01 = sycl::fma(w1d * x0d, static_cast<float>(dp4a(w1q1, x0q1, dp4a(w1q0, x0q0, 0))), acc01);
+        acc11 = sycl::fma(w1d * x1d, static_cast<float>(dp4a(w1q1, x1q1, dp4a(w1q0, x1q0, 0))), acc11);
+    }
+    a00 = acc00; a01 = acc01;
+    a10 = acc10; a11 = acc11;
+}
+
+inline void rowpair_iq4xs_v_t2(const uint8_t * r0, const uint8_t * r1,
+                               const BlockQ8_1 * x0, const BlockQ8_1 * x1,
+                               int lid,
+                               float & a00, float & a01,
+                               float & a10, float & a11) {
+    constexpr int NB = D_MODEL / 256; // 8
+    const int ib   = lid >> 1;
+    const int half = lid & 1;
+    float acc00 = 0.0f, acc01 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;
+    for (int b = 0; b < NB; ++b) {
+        const BlockQ8_1 & xb0 = x0[b * 8 + ib];
+        const int32_t x0q0 = xb0.qs[half * 2 + 0], x0q1 = xb0.qs[half * 2 + 1];
+        const int32_t x0q2 = xb0.qs[4 + half * 2 + 0], x0q3 = xb0.qs[4 + half * 2 + 1];
+        const float   x0d  = xb0.d;
+
+        const BlockQ8_1 & xb1 = x1[b * 8 + ib];
+        const int32_t x1q0 = xb1.qs[half * 2 + 0], x1q1 = xb1.qs[half * 2 + 1];
+        const int32_t x1q2 = xb1.qs[4 + half * 2 + 0], x1q3 = xb1.qs[4 + half * 2 + 1];
+        const float   x1d  = xb1.d;
+
+        for (int w = 0; w < 2; ++w) {
+            const uint8_t * p = (w ? r1 : r0) + static_cast<size_t>(b) * 136;
+            const uint32_t hdr0 = rd32(p);
+            const uint32_t hdr1 = rd32(p + 4);
+            const int ls = static_cast<int>(((hdr1 >> (4 * ib)) & 0x0Fu) |
+                                            (((hdr0 >> 16) >> (2 * ib)) & 3u) << 4);
+            const float dl = f16u(hdr0, 0) * static_cast<float>(ls - 32);
+            const sycl::uint2 q8 = *reinterpret_cast<const sycl::uint2 *>(p + 8 + ib * 16 + half * 8);
+            const auto first  = decode_iq4_xs_word(q8.x());
+            const auto second = decode_iq4_xs_word(q8.y());
+            const int32_t fx = static_cast<int32_t>(first.x()),  fy = static_cast<int32_t>(first.y());
+            const int32_t sx = static_cast<int32_t>(second.x()), sy = static_cast<int32_t>(second.y());
+
+            int32_t s0 = dp4a(fx, x0q0, 0);
+            s0 = dp4a(fy, x0q2, s0);
+            s0 = dp4a(sx, x0q1, s0);
+            s0 = dp4a(sy, x0q3, s0);
+
+            int32_t s1 = dp4a(fx, x1q0, 0);
+            s1 = dp4a(fy, x1q2, s1);
+            s1 = dp4a(sx, x1q1, s1);
+            s1 = dp4a(sy, x1q3, s1);
+
+            if (w) {
+                acc01 = sycl::fma(dl * x0d, static_cast<float>(s0), acc01);
+                acc11 = sycl::fma(dl * x1d, static_cast<float>(s1), acc11);
+            } else {
+                acc00 = sycl::fma(dl * x0d, static_cast<float>(s0), acc00);
+                acc10 = sycl::fma(dl * x1d, static_cast<float>(s1), acc10);
+            }
+        }
+    }
+    a00 = acc00; a01 = acc01;
+    a10 = acc10; a11 = acc11;
+}
+
+inline void launch_shexp_and_moe_hit_gate_up_q8_t2_reuse(
+        sycl::queue & q,
+        const uint8_t * shexp_gate_w,
+        const uint8_t * shexp_up_w,
+        const DeviceHitPlan * plan,
+        const BlockQ8_1 * x_q8,
+        BlockQ8_1 * shexp_hid_q8_out,
+        BlockQ8_1 * hit_hid_q8_out) {
+    constexpr int FUSED_WG = 512;
+    constexpr int FUSED_SGS = FUSED_WG / SG_SIZE; // 32
+    constexpr int WGS_PER_EXP = D_FF_EXP / FUSED_SGS; // 16
+    constexpr int N_GROUPS = 1 + 2 * N_EXPERTS_USED;  // 17 (0=shexp, 1..8=tok0, 9..16=tok1-only)
+    constexpr int X_BLKS = D_MODEL / 32;              // 64
+    constexpr size_t Q8_ROW_BYTES   = X_BLKS * 36;
+    constexpr size_t GATE_ROW_BYTES = (D_MODEL / 256) * 136;
+
+    q.submit([&](sycl::handler & h) {
+        sycl::local_accessor<BlockQ8_1, 1> slm_x(sycl::range<1>(2 * X_BLKS), h);
+        sycl::local_accessor<float, 1>     slm_hid(sycl::range<1>(2 * FUSED_SGS), h);
+        h.parallel_for(
+            sycl::nd_range<1>(static_cast<size_t>(N_GROUPS * WGS_PER_EXP) * FUSED_WG, FUSED_WG),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+                auto sg = item.get_sub_group();
+                const int group  = static_cast<int>(item.get_group(0));
+                const int wg_grp = group / WGS_PER_EXP;
+                const int wg_blk = group % WGS_PER_EXP;
+                const DeviceHitPlan & h0 = plan[0];
+                const DeviceHitPlan & h1 = plan[1];
+
+                int mode = 0; // 0=both(shexp), 1=both(routed), 2=tok0-only, 3=tok1-only
+                int k0 = -1, k1 = -1;
+                if (wg_grp == 0) {
+                    mode = 0;
+                } else if (wg_grp <= N_EXPERTS_USED) {
+                    k0 = wg_grp - 1;
+                    if (k0 >= h0.hit_count) return;
+                    const uint8_t * gp = h0.gate_ptrs[k0];
+                    for (int j = 0; j < h1.hit_count; ++j) {
+                        if (h1.gate_ptrs[j] == gp) { k1 = j; break; }
+                    }
+                    mode = (k1 >= 0) ? 1 : 2;
+                } else {
+                    k1 = wg_grp - 1 - N_EXPERTS_USED;
+                    if (k1 >= h1.hit_count) return;
+                    const uint8_t * gp = h1.gate_ptrs[k1];
+                    for (int j = 0; j < h0.hit_count; ++j) {
+                        if (h0.gate_ptrs[j] == gp) return; // handled by tok0 group
+                    }
+                    mode = 3;
+                }
+
+                const int tid   = static_cast<int>(item.get_local_id(0));
+                const int sg_id = tid / SG_SIZE;
+                const int lid   = static_cast<int>(sg.get_local_id()[0]);
+                auto slm_x_ptr  = slm_x.template get_multi_ptr<sycl::access::decorated::no>().get();
+
+                if (mode <= 1) {
+                    if (tid < 2 * X_BLKS) {
+                        slm_x_ptr[tid] = x_q8[tid];
+                    }
+                } else if (mode == 2) {
+                    if (tid < X_BLKS) {
+                        slm_x_ptr[tid] = x_q8[tid];
+                    }
+                } else {
+                    if (tid < X_BLKS) {
+                        slm_x_ptr[tid] = x_q8[X_BLKS + tid];
+                    }
+                }
+                sycl::group_barrier(item.get_group());
+
+                const int32_t r = wg_blk * FUSED_SGS + sg_id;
+                if (mode <= 1) {
+                    float g0 = 0.0f, u0 = 0.0f, g1 = 0.0f, u1 = 0.0f;
+                    if (mode == 0) {
+                        const size_t off = static_cast<size_t>(r) * Q8_ROW_BYTES;
+                        rowpair_q8_0_t2(shexp_gate_w + off, shexp_up_w + off,
+                                        slm_x_ptr, slm_x_ptr + X_BLKS, lid,
+                                        g0, u0, g1, u1);
+                    } else {
+                        const size_t off = static_cast<size_t>(r) * GATE_ROW_BYTES;
+                        rowpair_iq4xs_v_t2(h0.gate_ptrs[k0] + off, h0.up_ptrs[k0] + off,
+                                           slm_x_ptr, slm_x_ptr + X_BLKS, lid,
+                                           g0, u0, g1, u1);
+                    }
+                    const float rg0 = sycl::reduce_over_group(sg, g0, sycl::plus<float>());
+                    const float ru0 = sycl::reduce_over_group(sg, u0, sycl::plus<float>());
+                    const float rg1 = sycl::reduce_over_group(sg, g1, sycl::plus<float>());
+                    const float ru1 = sycl::reduce_over_group(sg, u1, sycl::plus<float>());
+                    if (lid == 0) {
+                        slm_hid[sg_id]             = qwen4::gpu::silu_dev(rg0) * ru0;
+                        slm_hid[FUSED_SGS + sg_id] = qwen4::gpu::silu_dev(rg1) * ru1;
+                    }
+                    sycl::group_barrier(item.get_group());
+                    if (sg_id == 0) {
+                        BlockQ8_1 * dst0 = (mode == 0)
+                            ? (shexp_hid_q8_out + 0 * WGS_PER_EXP + wg_blk)
+                            : (hit_hid_q8_out + (0 * N_EXPERTS_USED + k0) * WGS_PER_EXP + wg_blk);
+                        qwen4::gpu::quantize_block_q8_1_sg16(sg, lid, slm_hid[lid * 2], slm_hid[lid * 2 + 1], dst0);
+                    } else if (sg_id == 1) {
+                        BlockQ8_1 * dst1 = (mode == 0)
+                            ? (shexp_hid_q8_out + 1 * WGS_PER_EXP + wg_blk)
+                            : (hit_hid_q8_out + (1 * N_EXPERTS_USED + k1) * WGS_PER_EXP + wg_blk);
+                        qwen4::gpu::quantize_block_q8_1_sg16(
+                            sg, lid, slm_hid[FUSED_SGS + lid * 2], slm_hid[FUSED_SGS + lid * 2 + 1], dst1);
+                    }
+                } else {
+                    float g = 0.0f, u = 0.0f;
+                    const size_t off = static_cast<size_t>(r) * GATE_ROW_BYTES;
+                    if (mode == 2) {
+                        rowpair_iq4xs_v(h0.gate_ptrs[k0] + off, h0.up_ptrs[k0] + off, slm_x_ptr, lid, g, u);
+                    } else {
+                        rowpair_iq4xs_v(h1.gate_ptrs[k1] + off, h1.up_ptrs[k1] + off, slm_x_ptr, lid, g, u);
+                    }
+                    const float rg = sycl::reduce_over_group(sg, g, sycl::plus<float>());
+                    const float ru = sycl::reduce_over_group(sg, u, sycl::plus<float>());
+                    if (lid == 0) {
+                        slm_hid[sg_id] = qwen4::gpu::silu_dev(rg) * ru;
+                    }
+                    sycl::group_barrier(item.get_group());
+                    if (sg_id == 0) {
+                        BlockQ8_1 * dst = (mode == 2)
+                            ? (hit_hid_q8_out + (0 * N_EXPERTS_USED + k0) * WGS_PER_EXP + wg_blk)
+                            : (hit_hid_q8_out + (1 * N_EXPERTS_USED + k1) * WGS_PER_EXP + wg_blk);
+                        qwen4::gpu::quantize_block_q8_1_sg16(sg, lid, slm_hid[lid * 2], slm_hid[lid * 2 + 1], dst);
+                    }
+                }
+            });
+    });
+}
+
+inline void q4k_eval_one(const uint8_t * blk, const BlockQ8_1 * xk, int c, int l8, float & ea) {
+    const sycl::uint4 hdr = *reinterpret_cast<const sycl::uint4 *>(blk);
+    const sycl::uint2 q   = *reinterpret_cast<const sycl::uint2 *>(blk + 16 + c * 32 + l8 * 8);
+    const float d    = f16u(hdr.x(), 0);
+    const float dmin = f16u(hdr.x(), 16);
+    float d1, min1, d2, min2;
+    qwen4::gpu::unpack_k4_scales(c, hdr.y(), hdr.z(), hdr.w(), d, dmin, d1, min1, d2, min2);
+    const BlockQ8_1 & xlo = xk[c * 2 + 0];
+    const BlockQ8_1 & xhi = xk[c * 2 + 1];
+    const int32_t ql0 = static_cast<int32_t>(q.x() & 0x0F0F0F0Fu);
+    const int32_t ql1 = static_cast<int32_t>(q.y() & 0x0F0F0F0Fu);
+    const int32_t qh0 = static_cast<int32_t>((q.x() >> 4) & 0x0F0F0F0Fu);
+    const int32_t qh1 = static_cast<int32_t>((q.y() >> 4) & 0x0F0F0F0Fu);
+    const int32_t sl  = dp4a(ql1, xlo.qs[l8 * 2 + 1], dp4a(ql0, xlo.qs[l8 * 2 + 0], 0));
+    const int32_t sh  = dp4a(qh1, xhi.qs[l8 * 2 + 1], dp4a(qh0, xhi.qs[l8 * 2 + 0], 0));
+    ea = sycl::fma(-0.25f, sycl::fma(min1, xlo.s, min2 * xhi.s),
+                   sycl::fma(d1 * xlo.d, static_cast<float>(sl),
+                             sycl::fma(d2 * xhi.d, static_cast<float>(sh), 0.0f)));
+}
+
+inline void q4k_eval_two(const uint8_t * blk,
+                         const BlockQ8_1 * xk0, const BlockQ8_1 * xk1,
+                         int c, int l8,
+                         float & ea0, float & ea1) {
+    const sycl::uint4 hdr = *reinterpret_cast<const sycl::uint4 *>(blk);
+    const sycl::uint2 q   = *reinterpret_cast<const sycl::uint2 *>(blk + 16 + c * 32 + l8 * 8);
+    const float d    = f16u(hdr.x(), 0);
+    const float dmin = f16u(hdr.x(), 16);
+    float d1, min1, d2, min2;
+    qwen4::gpu::unpack_k4_scales(c, hdr.y(), hdr.z(), hdr.w(), d, dmin, d1, min1, d2, min2);
+    const int32_t ql0 = static_cast<int32_t>(q.x() & 0x0F0F0F0Fu);
+    const int32_t ql1 = static_cast<int32_t>(q.y() & 0x0F0F0F0Fu);
+    const int32_t qh0 = static_cast<int32_t>((q.x() >> 4) & 0x0F0F0F0Fu);
+    const int32_t qh1 = static_cast<int32_t>((q.y() >> 4) & 0x0F0F0F0Fu);
+
+    const BlockQ8_1 & x0lo = xk0[c * 2 + 0];
+    const BlockQ8_1 & x0hi = xk0[c * 2 + 1];
+    const int32_t sl0 = dp4a(ql1, x0lo.qs[l8 * 2 + 1], dp4a(ql0, x0lo.qs[l8 * 2 + 0], 0));
+    const int32_t sh0 = dp4a(qh1, x0hi.qs[l8 * 2 + 1], dp4a(qh0, x0hi.qs[l8 * 2 + 0], 0));
+    ea0 = sycl::fma(-0.25f, sycl::fma(min1, x0lo.s, min2 * x0hi.s),
+                    sycl::fma(d1 * x0lo.d, static_cast<float>(sl0),
+                              sycl::fma(d2 * x0hi.d, static_cast<float>(sh0), 0.0f)));
+
+    const BlockQ8_1 & x1lo = xk1[c * 2 + 0];
+    const BlockQ8_1 & x1hi = xk1[c * 2 + 1];
+    const int32_t sl1 = dp4a(ql1, x1lo.qs[l8 * 2 + 1], dp4a(ql0, x1lo.qs[l8 * 2 + 0], 0));
+    const int32_t sh1 = dp4a(qh1, x1hi.qs[l8 * 2 + 1], dp4a(qh0, x1hi.qs[l8 * 2 + 0], 0));
+    ea1 = sycl::fma(-0.25f, sycl::fma(min1, x1lo.s, min2 * x1hi.s),
+                    sycl::fma(d1 * x1lo.d, static_cast<float>(sl1),
+                              sycl::fma(d2 * x1hi.d, static_cast<float>(sh1), 0.0f)));
+}
+
+inline void launch_shexp_and_moe_hit_down_q8_t2_reuse(
+        sycl::queue & q,
+        const uint8_t * shexp_down_w,
+        const BlockQ8_1 * shexp_hid_q8,
+        const float * gate_logit_ptr,
+        const DeviceHitPlan * plan,
+        const BlockQ8_1 * hit_hid_q8,
+        float * block_out) {
+    constexpr int SPLIT_K = 2;
+    constexpr int ROWS_PER_WG = qwen4::gpu::SGS_PER_WG / SPLIT_K; // 4 rows/WG
+    constexpr int BLKS_PER_EXP = D_FF_EXP / 32;                   // 16
+    constexpr int SHEXP_BLKS   = D_FF_SHEXP / 32;                 // 16
+    constexpr size_t SHEXP_DOWN_ROW_BYTES = SHEXP_BLKS * 36;
+    constexpr size_t EXP_DOWN_ROW_BYTES   = (D_FF_EXP / 256) * 144;
+    const size_t n_wgs = static_cast<size_t>(D_MODEL / ROWS_PER_WG); // 512 WGs
+
+    q.submit([&](sycl::handler & h) {
+        sycl::local_accessor<float, 1> slm(sycl::range<1>(2 * ROWS_PER_WG * SPLIT_K), h);
+        h.parallel_for(
+            sycl::nd_range<1>(n_wgs * qwen4::gpu::WG_SIZE, qwen4::gpu::WG_SIZE),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+                auto sg = item.get_sub_group();
+                const int sg_in_wg = static_cast<int>(item.get_local_id(0)) / SG_SIZE;
+                const int lid      = static_cast<int>(sg.get_local_id()[0]);
+                const size_t wg_id = item.get_group(0);
+                const DeviceHitPlan & h0 = plan[0];
+                const DeviceHitPlan & h1 = plan[1];
+                const int local_r = sg_in_wg / SPLIT_K;
+                const int k_split = sg_in_wg & 1;
+                const int32_t r   = static_cast<int32_t>(wg_id) * ROWS_PER_WG + local_r;
+                const int c  = lid >> 2;
+                const int l8 = lid & 3;
+
+                // 1. Shared expert (Q8_0): read weights ONCE for both tokens
+                const uint8_t * sh_row = shexp_down_w + static_cast<size_t>(r) * SHEXP_DOWN_ROW_BYTES;
+                const BlockQ8_1 * sx0  = shexp_hid_q8;
+                const BlockQ8_1 * sx1  = shexp_hid_q8 + SHEXP_BLKS;
+                float sa0 = 0.0f, sa1 = 0.0f;
+                const int blk_in_sg = lid >> 2;
+                const int q_pair    = lid & 3;
+                for (int b4 = k_split; b4 < (SHEXP_BLKS >> 2); b4 += SPLIT_K) {
+                    const int b = b4 * 4 + blk_in_sg;
+                    const uint8_t * p = sh_row + static_cast<size_t>(b) * 36;
+                    const float   wd  = f16u(rd32(p), 0);
+                    const int32_t wq0 = static_cast<int32_t>(rd32(p + 4 + q_pair * 8));
+                    const int32_t wq1 = static_cast<int32_t>(rd32(p + 8 + q_pair * 8));
+                    const BlockQ8_1 & xb0 = sx0[b];
+                    const BlockQ8_1 & xb1 = sx1[b];
+                    sa0 = sycl::fma(wd * xb0.d,
+                                    static_cast<float>(dp4a(wq1, xb0.qs[q_pair * 2 + 1], dp4a(wq0, xb0.qs[q_pair * 2 + 0], 0))),
+                                    sa0);
+                    sa1 = sycl::fma(wd * xb1.d,
+                                    static_cast<float>(dp4a(wq1, xb1.qs[q_pair * 2 + 1], dp4a(wq0, xb1.qs[q_pair * 2 + 0], 0))),
+                                    sa1);
+                }
+                float tot0 = qwen4::gpu::sigmoid_dev(gate_logit_ptr[0]) * sa0;
+                float tot1 = qwen4::gpu::sigmoid_dev(gate_logit_ptr[N_EXPERTS + 1]) * sa1;
+
+                // 2. Routed experts (Q4_K): deduplicate between h0 and h1
+                const size_t eoff = static_cast<size_t>(r) * EXP_DOWN_ROW_BYTES + static_cast<size_t>(k_split) * 144;
+                uint32_t done1_mask = 0u;
+                for (int k0 = 0; k0 < h0.hit_count; ++k0) {
+                    const uint8_t * dp = h0.down_ptrs[k0];
+                    int k1 = -1;
+                    for (int j = 0; j < h1.hit_count; ++j) {
+                        if (h1.down_ptrs[j] == dp) { k1 = j; break; }
+                    }
+                    const BlockQ8_1 * xk0 = hit_hid_q8 + (0 * N_EXPERTS_USED + k0) * BLKS_PER_EXP + k_split * 8;
+                    if (k1 >= 0) {
+                        done1_mask |= (1u << k1);
+                        const BlockQ8_1 * xk1 = hit_hid_q8 + (1 * N_EXPERTS_USED + k1) * BLKS_PER_EXP + k_split * 8;
+                        float ea0, ea1;
+                        q4k_eval_two(dp + eoff, xk0, xk1, c, l8, ea0, ea1);
+                        tot0 = sycl::fma(h0.weights[k0], ea0, tot0);
+                        tot1 = sycl::fma(h1.weights[k1], ea1, tot1);
+                    } else {
+                        float ea0;
+                        q4k_eval_one(dp + eoff, xk0, c, l8, ea0);
+                        tot0 = sycl::fma(h0.weights[k0], ea0, tot0);
+                    }
+                }
+                for (int k1 = 0; k1 < h1.hit_count; ++k1) {
+                    if (done1_mask & (1u << k1)) continue;
+                    const BlockQ8_1 * xk1 = hit_hid_q8 + (1 * N_EXPERTS_USED + k1) * BLKS_PER_EXP + k_split * 8;
+                    float ea1;
+                    q4k_eval_one(h1.down_ptrs[k1] + eoff, xk1, c, l8, ea1);
+                    tot1 = sycl::fma(h1.weights[k1], ea1, tot1);
+                }
+
+                const float s0 = sycl::reduce_over_group(sg, tot0, sycl::plus<float>());
+                const float s1 = sycl::reduce_over_group(sg, tot1, sycl::plus<float>());
+                if (lid == 0) {
+                    slm[local_r * SPLIT_K + k_split] = s0;
+                    slm[ROWS_PER_WG * SPLIT_K + local_r * SPLIT_K + k_split] = s1;
+                }
+                sycl::group_barrier(item.get_group());
+                if (k_split == 0 && lid == 0) {
+                    block_out[0 * D_MODEL + r] = slm[local_r * SPLIT_K + 0] + slm[local_r * SPLIT_K + 1];
+                    block_out[1 * D_MODEL + r] = slm[ROWS_PER_WG * SPLIT_K + local_r * SPLIT_K + 0]
+                                               + slm[ROWS_PER_WG * SPLIT_K + local_r * SPLIT_K + 1];
+                }
+            });
+    });
+}
+
 } // namespace qwen4::gpu::moehit
