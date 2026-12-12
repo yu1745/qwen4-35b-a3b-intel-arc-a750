@@ -3620,7 +3620,7 @@ struct Qwen4GpuEngine::Impl {
         const int32_t decode_rows = draft_margin >= 0 ? 4 : (w.mtp ? 2 : 1);
         const int32_t C = std::max(1, opts.max_ctx);
         max_blocks = (C + IDX_KPOOL - 1) / IDX_KPOOL;
-        idx_score_chunk = std::min(B, 32);
+        idx_score_chunk = std::min(B, std::clamp(env_int("QWEN4_QSA_CHUNK", 32), 32, 256));
 
         // Allocate pinned host staging buffers first (sized to cover 256K prefill indexer scores).
         const size_t min_prefill_io =
@@ -4484,6 +4484,7 @@ struct Qwen4GpuEngine::Impl {
         return true;
     }
 
+    template <GGMLType Down = GGMLType::Q8_0, GGMLType Up = GGMLType::Q6_K>
     void hc_mix_gpu(
             const float * d_res_in,
             const float * w_norm,
@@ -4504,12 +4505,12 @@ struct Qwen4GpuEngine::Impl {
         gpu::launch_grouped_rmsnorm(
             q_compute, d_res_in, w_norm, xn, n_tokens * HC_MULT, HC_MULT, D_MODEL, xn_q8);
         const int32_t down_rows = has_inject ? HC_DOWN_INJ_ROWS : HC_LOW_RANK;
-        gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
+        gpu::launch_matmul_q8_1_batch<Down>(
             q_compute, w_down_inject, HC_DIM, down_rows, xn_q8, lo_inj, down_rows, n_tokens, verify_pair);
         gpu::launch_hc_scale_silu_inject(
             q_compute, lo_inj, down_rows, has_inject, lo_silu, d_inject_out, n_tokens, lo_silu_q8);
         if (has_inject) {
-            gpu::launch_matmul_q8_1_batch<GGMLType::Q6_K>(
+            gpu::launch_matmul_q8_1_batch<Up>(
                 q_compute, w_up, HC_LOW_RANK, HC_DIM, lo_silu_q8, gate, HC_DIM, n_tokens, verify_pair);
         } else {
             gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
@@ -5320,9 +5321,15 @@ struct Qwen4GpuEngine::Impl {
                 const int32_t cnt = std::min(idx_score_chunk, n_tokens - c0);
                 const int32_t max_nv = (start_pos + c0 + cnt) / IDX_KPOOL;
                 if (max_nv > IDX_TOP_BLOCKS) {
-                    gpu::launch_qsa_indexer_score(
-                        q_compute, d_idx_q + static_cast<size_t>(c0) * IDX_HEADS * IDX_DIM,
-                        d_qsa_pooled_k[qi], d_idx_scores, cnt, max_nv);
+                    static const bool no_idx_xmx = std::getenv("QWEN4_NO_IDX_XMX") != nullptr;
+                    const auto * queries = d_idx_q + static_cast<size_t>(c0) * IDX_HEADS * IDX_DIM;
+                    if (!no_idx_xmx && cnt >= 16 && max_nv >= 2048 && !gpu::xmx_disabled()) {
+                        gpu::launch_qsa_indexer_score_xmx(q_compute, queries, d_qsa_pooled_k[qi],
+                                                           d_idx_scores, cnt, max_nv);
+                    } else {
+                        gpu::launch_qsa_indexer_score(q_compute, queries, d_qsa_pooled_k[qi],
+                                                       d_idx_scores, cnt, max_nv);
+                    }
                 }
                 gpu::launch_qsa_select_blocks_radix<0>(
                     q_compute, d_idx_scores, max_nv, d_pf_sel_blocks, d_pf_sel_pos, d_pf_sel_n,
@@ -6608,14 +6615,18 @@ struct Qwen4GpuEngine::Impl {
         }
         static const bool mtp_pf_off = gpu::xmx_disabled() || std::getenv("QWEN4_NO_MTP_GPU_PREFILL") ||
                                        std::getenv("QWEN4_NO_MTP_GPU");
-        if (capture.mtp_res && capture.mtp_prev && n_tokens >= gpu::XMX_PREFILL_MIN_ROWS &&
+        static const bool qsa_pf_off = std::getenv("QWEN4_NO_MTP_QSA_GPU_PREFILL") != nullptr;
+        const bool append_draft = capture.mtp_qsa && !qsa_pf_off && n_tokens > 1;
+        if (capture.mtp_res && capture.mtp_prev && (append_draft || n_tokens >= gpu::XMX_PREFILL_MIN_ROWS) &&
             !verify_pair && !mtp_pf_off && weights->mtp) {
             std::string err;
             if (!mtp_dense_base && !setup_mtp_dense(*weights, err)) {
                 std::fprintf(stderr, "MTP: draft prefill stays on the host: %s\n", err.c_str());
             } else if (d_mtp.eh_proj) {
-                mtp_prefill_eh(n_tokens, capture.mtp_prev, capture.mtp_res);
-                capture.mtp_res_filled = true;
+                mtp_prefill_eh(n_tokens, capture.mtp_prev, capture.mtp_res,
+                               append_draft ? capture.mtp_qsa : nullptr, capture.mtp_pos);
+                capture.mtp_qsa_filled = append_draft;
+                capture.mtp_res_filled = !append_draft;
             }
         }
         if (n_tokens > 1 && !verify_pair) {
@@ -6634,23 +6645,31 @@ struct Qwen4GpuEngine::Impl {
     // The MTP draft's input rows of a prefill chunk, on the GPU: for token t, the normalized
     // embedding next to the normalized trunk residual of position t - 1 (prev0 for t = 0, else
     // d_res_hc row t - 1, which the forward just wrote), times eh_proj (Q5_K 4096 -> 2048 per
-    // stream row; float activations in fp16 on the XMX engines, close to the host's f32 matmul). The host draft then only runs hc_mix and its attention history on the
-    // result (Qwen4MtpDraft::forward_prefill) instead of the eh_proj matmul on the CPU. Runs
-    // after the forward, in the union scratch, in pieces that fit it. QWEN4_NO_MTP_GPU_PREFILL=1
-    // leaves the whole draft prefill on the host.
-    void mtp_prefill_eh(int32_t n_tokens, const float * h_prev0, float * h_out) {
+    // stream row). With a draft history, also project its K/V and index keys on the GPU
+    // as in B-22's PR #1. The host still owns checkpoints and partial index groups.
+    void mtp_prefill_eh(int32_t n_tokens, const float * h_prev0, float * h_out,
+                        QsaLayerState * history, int32_t start_pos) {
         constexpr size_t EH = 2 * D_MODEL;
         constexpr size_t per_tok = D_MODEL * sizeof(float)                               // emb
                                  + HC_MULT * EH * sizeof(float)                          // eh rows
                                  + static_cast<size_t>(HC_DIM) * sizeof(float) + 3 * 64; // res + align
         const size_t head = align_up(static_cast<size_t>(HC_DIM) * sizeof(float), 64);
-        const int32_t piece = static_cast<int32_t>(std::clamp<size_t>((d_union_bytes - head) / per_tok, 1, n_tokens));
+        size_t rows = std::min<size_t>((d_union_bytes - head) / per_tok, n_tokens);
+        if (history) {
+            if (start_pos < 0 || start_pos > history->max_ctx - n_tokens)
+                throw std::runtime_error("MTP prefill exceeds draft context");
+            // The input projection and HC scratch share the front of the union.
+            // Its last two live regions are the HC gate and the projection result.
+            const size_t gate_offset = reinterpret_cast<uint8_t *>(d_pf_hc_gate) - d_union_base;
+            rows = std::min(rows, (d_union_bytes - gate_offset) / (2 * HC_DIM * sizeof(float)));
+        }
+        if (!rows) throw std::runtime_error("MTP prefill scratch too small");
+        const int32_t piece = static_cast<int32_t>(rows);
         float * d_prev0 = reinterpret_cast<float *>(d_union_base);
         uint8_t * base = d_union_base + head;
         float * d_e  = reinterpret_cast<float *>(base);
         float * d_eh = reinterpret_cast<float *>(base + align_up(static_cast<size_t>(piece) * D_MODEL * sizeof(float), 64));
-        float * d_r = reinterpret_cast<float *>(
-            reinterpret_cast<uint8_t *>(d_eh) + align_up(static_cast<size_t>(piece) * HC_MULT * EH * sizeof(float), 64));
+        float * d_r = reinterpret_cast<float *>(d_union_base + (d_union_bytes & ~size_t(63))) - rows * HC_DIM;
         std::memcpy(h_io_stage, h_prev0, static_cast<size_t>(HC_DIM) * sizeof(float));
         q_compute.memcpy(d_prev0, h_io_stage, static_cast<size_t>(HC_DIM) * sizeof(float)).wait_and_throw();
         for (int32_t c0 = 0; c0 < n_tokens; c0 += piece) {
@@ -6669,9 +6688,52 @@ struct Qwen4GpuEngine::Impl {
             }
             gpu::launch_matmul_f32_xmx<GGMLType::Q5_K>(
                 q_compute, d_mtp.eh_proj, static_cast<int32_t>(EH), D_MODEL, d_eh, d_r, D_MODEL, cnt * HC_MULT);
+            if (history) {
+                append_draft_history(*history, start_pos + c0, d_r, cnt);
+                continue;
+            }
             const size_t bytes = static_cast<size_t>(cnt) * HC_DIM * sizeof(float);
             q_compute.memcpy(h_io_stage, d_r, bytes).wait_and_throw();
             std::memcpy(h_out + static_cast<size_t>(c0) * HC_DIM, h_io_stage, bytes);
+        }
+    }
+
+    void append_draft_history(QsaLayerState & history, int32_t start, const float * residual, int32_t n) {
+        hc_mix_gpu<GGMLType::Q5_K, GGMLType::Q5_K>(residual, d_mtp.hc_attn_norm,
+            d_mtp.hc_attn_down_inject, d_mtp.hc_attn_up, true, d_hc_mixed, d_hc_inject, n);
+
+        // The in-order queue has consumed HC scratch. Reuse the trunk QSA workspace.
+        constexpr int32_t width = N_KV_HEADS * HEAD_DIM;
+        float * k = d_qsa_qkv_raw;
+        float * v = k + static_cast<size_t>(n) * width;
+        gpu::launch_matmul_q8_1_batch<GGMLType::Q5_K>(
+            q_compute, d_mtp.attn_k, D_MODEL, width, d_hc_mixed_q8, k, width, n);
+        gpu::launch_matmul_q8_1_batch<GGMLType::Q5_K>(
+            q_compute, d_mtp.attn_v, D_MODEL, width, d_hc_mixed_q8, v, width, n);
+        if (n >= 64) {
+            gpu::launch_matmul_f32_xmx<GGMLType::BF16>(
+                q_compute, d_mtp.indexer_k_proj, D_MODEL, IDX_DIM, d_hc_mixed, d_idx_k_raw, IDX_DIM, n);
+        } else {
+            gpu::launch_matmul(q_compute, GGMLType::BF16, d_mtp.indexer_k_proj, D_MODEL, IDX_DIM,
+                               d_hc_mixed, D_MODEL, d_idx_k_raw, IDX_DIM, n);
+        }
+        gpu::launch_qsa_qkv_rope_pack<true>(q_compute, nullptr, k, v, nullptr, d_mtp.attn_k_norm,
+            nullptr, nullptr, d_qsa_k_scratch, d_qsa_v_scratch, start, n);
+
+        constexpr size_t row_bytes = width * sizeof(uint16_t);
+        const size_t kv_bytes = static_cast<size_t>(n) * row_bytes;
+        const size_t idx_bytes = static_cast<size_t>(n) * IDX_DIM * sizeof(float);
+        if (2 * kv_bytes + idx_bytes > h_io_bytes) throw std::runtime_error("MTP staging buffer too small");
+        auto * index = reinterpret_cast<float *>(h_io_stage + 2 * kv_bytes);
+        q_compute.memcpy(h_io_stage, d_qsa_k_scratch, kv_bytes);
+        q_compute.memcpy(h_io_stage + kv_bytes, d_qsa_v_scratch, kv_bytes);
+        q_compute.memcpy(index, d_idx_k_raw, idx_bytes).wait_and_throw();
+        const auto * norm = weights->mtp->layer.indexer_k_norm.as<float>();
+        for (int32_t t = 0; t < n; ++t) {
+            const int32_t pos = start + t;
+            std::memcpy(history.ensure_k_slot(pos), h_io_stage + t * row_bytes, row_bytes);
+            std::memcpy(history.ensure_v_slot(pos), h_io_stage + kv_bytes + t * row_bytes, row_bytes);
+            qsa_append_index_key(history, pos, index + static_cast<size_t>(t) * IDX_DIM, norm);
         }
     }
 

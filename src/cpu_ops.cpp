@@ -584,6 +584,30 @@ void deltanet_layer(
 // QSA Sparse Attention Layer (Host-RAM Paged KV + Compact Pooled Indexer K)
 // ============================================================================
 
+// Pool four raw keys before applying normalization and RoPE at the first position.
+void qsa_append_index_key(QsaLayerState & st, int32_t p, const float * ik_raw, const float * idx_k_norm_w) {
+    const int32_t rem = p % IDX_KPOOL;
+    if (rem < IDX_KPOOL - 1) {
+        std::memcpy(st.tail_k_raw.data() + rem * IDX_DIM, ik_raw, IDX_DIM * sizeof(float));
+    } else {
+        const int32_t b = p / IDX_KPOOL;
+        float pooled[IDX_DIM];
+        const float inv_k = 1.0f / static_cast<float>(IDX_KPOOL);
+        for (int64_t d = 0; d < IDX_DIM; ++d) {
+            pooled[d] = (st.tail_k_raw[0 * IDX_DIM + d] +
+                         st.tail_k_raw[1 * IDX_DIM + d] +
+                         st.tail_k_raw[2 * IDX_DIM + d] +
+                         ik_raw[d]) * inv_k;
+        }
+        rmsnorm_f32(pooled, idx_k_norm_w, pooled, IDX_DIM, RMS_EPS);
+        apply_imrope_1d_inplace(pooled, IDX_DIM, b * IDX_KPOOL);
+        uint16_t * dst_pool = st.pooled_k.data() + static_cast<size_t>(b) * IDX_DIM;
+        for (int64_t d = 0; d < IDX_DIM; ++d) {
+            dst_pool[d] = fp32_to_fp16(pooled[d]);
+        }
+    }
+}
+
 void qsa_layer(
         const Qwen4LayerWeights & lw,
         QsaLayerState & st,
@@ -632,28 +656,7 @@ void qsa_layer(
             }
         }
 
-        // Update QSA 4:1 Indexer K pool (pool raw keys BEFORE norm & RoPE, then norm + RoPE at first member pos 4*b)
-        const float * ik_raw = idx_k_buf + t * IDX_DIM;
-        const int32_t rem = p % IDX_KPOOL;
-        if (rem < IDX_KPOOL - 1) {
-            std::memcpy(st.tail_k_raw.data() + rem * IDX_DIM, ik_raw, IDX_DIM * sizeof(float));
-        } else {
-            const int32_t b = p / IDX_KPOOL;
-            float pooled[IDX_DIM];
-            const float inv_k = 1.0f / static_cast<float>(IDX_KPOOL);
-            for (int64_t d = 0; d < IDX_DIM; ++d) {
-                pooled[d] = (st.tail_k_raw[0 * IDX_DIM + d] +
-                             st.tail_k_raw[1 * IDX_DIM + d] +
-                             st.tail_k_raw[2 * IDX_DIM + d] +
-                             ik_raw[d]) * inv_k;
-            }
-            rmsnorm_f32(pooled, idx_k_norm_w, pooled, IDX_DIM, RMS_EPS);
-            apply_imrope_1d_inplace(pooled, IDX_DIM, b * IDX_KPOOL);
-            uint16_t * dst_pool = st.pooled_k.data() + static_cast<size_t>(b) * IDX_DIM;
-            for (int64_t d = 0; d < IDX_DIM; ++d) {
-                dst_pool[d] = fp32_to_fp16(pooled[d]);
-            }
-        }
+        qsa_append_index_key(st, p, idx_k_buf + t * IDX_DIM, idx_k_norm_w);
 
         if (!block_out) continue;
 

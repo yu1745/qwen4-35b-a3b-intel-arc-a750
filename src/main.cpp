@@ -388,13 +388,16 @@ int main(int argc, char ** argv) {
         if (mtp && !mtp_res.empty()) {
             prefill_capture.mtp_prev = mtp_residuals.data();
             prefill_capture.mtp_res = mtp_res.data();
+            prefill_capture.mtp_qsa = &mtp->mutable_qsa_state();
+            prefill_capture.mtp_pos = mtp->position();
         }
         run_forward(tokens.data() + off, chunk,
                     is_last_chunk ? logits.data() : nullptr,
                     (!dump_debug_dir.empty() && is_last_chunk) ? &dbg : nullptr,
                     mtp ? &prefill_capture : nullptr);
         if (mtp) {
-            if (prefill_capture.mtp_res_filled) mtp->forward_prefill(mtp_res.data(), chunk);
+            if (prefill_capture.mtp_qsa_filled) mtp->set_position(prefill_capture.mtp_pos + chunk);
+            else if (prefill_capture.mtp_res_filled) mtp->forward_prefill(mtp_res.data(), chunk);
             else mtp->forward(tokens.data() + off, mtp_residuals.data(), chunk);
             carry_residual(chunk);
         }

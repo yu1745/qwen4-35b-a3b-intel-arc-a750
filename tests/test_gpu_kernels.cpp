@@ -598,6 +598,33 @@ int main(int argc, char ** argv) {
         sycl::free(d_iq, q); sycl::free(d_pk, q); sycl::free(d_sc, q);
     }
 
+    // Both dimensions end in partial XMX tiles. Round queries to the same
+    // precision as the matrix engine before comparing the two reductions.
+    {
+        constexpr int NT = 37, NV = 2053;
+        std::mt19937 gen(9134);
+        std::normal_distribution<float> normal(0.0f, 0.3f);
+        std::vector<float> iq(NT * IDX_HEADS * IDX_DIM);
+        std::vector<uint16_t> pk(NV * IDX_DIM);
+        for (auto &v : iq) v = fp16_to_fp32(gpu::float_to_f16_bits(normal(gen)));
+        for (auto &v : pk) v = gpu::float_to_f16_bits(normal(gen));
+        auto * d_iq = sycl::malloc_device<float>(iq.size(), q);
+        auto * d_pk = sycl::malloc_device<uint16_t>(pk.size(), q);
+        auto * d_sc = sycl::malloc_device<float>(NT * NV, q);
+        q.memcpy(d_iq, iq.data(), iq.size() * sizeof(float));
+        q.memcpy(d_pk, pk.data(), pk.size() * sizeof(uint16_t));
+        std::vector<float> ref(NT * NV), got(NT * NV);
+        gpu::launch_qsa_indexer_score(q, d_iq, d_pk, d_sc, NT, NV);
+        q.memcpy(ref.data(), d_sc, ref.size() * sizeof(float));
+        q.memset(d_sc, 0xff, ref.size() * sizeof(float));
+        gpu::launch_qsa_indexer_score_xmx(q, d_iq, d_pk, d_sc, NT, NV);
+        q.memcpy(got.data(), d_sc, got.size() * sizeof(float)).wait_and_throw();
+        all_ok &= std::all_of(got.begin(), got.end(), [](float v) { return std::isfinite(v); });
+        all_ok &= check_pass("XMX QSA indexer [T=37, nv=2053]", compare_f32(ref.data(), got.data(), got.size()),
+                             0.999999, 1e-4);
+        sycl::free(d_iq, q); sycl::free(d_pk, q); sycl::free(d_sc, q);
+    }
+
     // 4. Test MoE Hit Gate/Up/SwiGLU + Down Accum across 4 experts against CPU vec_dot_f32
     std::printf("\n=== 4. MoE Hit Kernels (4 experts IQ4_XS + Q4_K vs vec_dot_f32) ===\n");
     {
@@ -1664,6 +1691,17 @@ int main(int argc, char ** argv) {
                             test_pos == 10 ? "Stage 2E QSA Prep [pos=10] K/Pool" : "Stage 2E QSA Prep [pos=63] K/Pool",
                             fp16_exact ? "PASS" : "FAIL");
                 all_ok &= fp16_exact;
+                // Draft prefill skips the Q heads. Both K and V must land in the
+                // same FP16 order as the full projection, including the last head.
+                gpu::launch_qsa_qkv_rope_pack<true>(q, nullptr, d_kr, d_vr, nullptr, d_kn,
+                    nullptr, nullptr, d_kf2, d_vf2, test_pos, 1);
+                std::vector<uint16_t> ref_v(r_k.size()), got_v(r_k.size());
+                q.memcpy(f_k.data(), d_kf2, f_k.size() * sizeof(uint16_t));
+                q.memcpy(ref_v.data(), d_vfr, ref_v.size() * sizeof(uint16_t));
+                q.memcpy(got_v.data(), d_vf2, got_v.size() * sizeof(uint16_t)).wait_and_throw();
+                const bool kv_exact = f_k == r_k && ref_v == got_v;
+                std::printf("  [%s] Draft KV-only RoPE [pos=%d]\n", kv_exact ? "PASS" : "FAIL", test_pos);
+                all_ok &= kv_exact;
             }
 
             // After rejecting token 1, overwrite its position with a different

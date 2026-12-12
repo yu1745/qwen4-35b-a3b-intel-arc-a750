@@ -26,6 +26,11 @@ struct ForwardCapture {
     const float * mtp_prev = nullptr;
     float * mtp_res = nullptr;
     bool mtp_res_filled = false;
+    // When provided, GPU prefill can append draft KV directly to the host history.
+    // The caller advances the draft position only after the whole chunk succeeds.
+    QsaLayerState * mtp_qsa = nullptr;
+    int32_t mtp_pos = 0;
+    bool mtp_qsa_filled = false;
     float * first_logits = nullptr; // [VOCAB_SIZE], first row of a two-token verification
     // Greedy decoding only needs the five best tokens. With the decode command graph the GPU
     // computes them: the engine fills `topk` and sets `topk_filled`, and `out_logits` is not

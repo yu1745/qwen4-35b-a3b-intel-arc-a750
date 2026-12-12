@@ -63,6 +63,9 @@ void deltanet_layer(
     int64_t n_tokens,
     DeltaNetLayerState * first_state = nullptr);
 
+// Append one raw index key, including an incomplete four-token group across calls.
+void qsa_append_index_key(QsaLayerState & st, int32_t p, const float * ik_raw, const float * idx_k_norm_w);
+
 // QSA sparse attention layer (Host-RAM paged FP16 KV + compact FP16 pooled Indexer K)
 void qsa_layer(
     const Qwen4LayerWeights & lw,

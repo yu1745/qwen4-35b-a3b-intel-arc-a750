@@ -166,12 +166,11 @@ inline sycl::vec<sycl::half, 4> moe_xmx_q8_word(const BlockQ8_1 & block, int wor
 
 inline void moe_xmx_pack_weight_subblock(const uint8_t * row, int kb, sycl::half * dst) {
     constexpr int PAIR_STRIDE = 16;
-    float w[32];
+    sycl::half w[32];
     xmx_detail::decode_sub32<GGMLType::IQ4_XS>(row, kb, w);
     #pragma unroll
     for (int p = 0; p < 16; ++p) {
-        const sycl::vec<sycl::half, 2> values(static_cast<sycl::half>(w[2 * p]),
-                                               static_cast<sycl::half>(w[2 * p + 1]));
+        const sycl::vec<sycl::half, 2> values(w[2 * p], w[2 * p + 1]);
         *reinterpret_cast<sycl::vec<sycl::half, 2> *>(dst + p * PAIR_STRIDE) = values;
     }
 }

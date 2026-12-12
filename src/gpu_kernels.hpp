@@ -7,6 +7,7 @@
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/experimental/cache_control_properties.hpp>
 
+#include <cassert>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
@@ -3219,6 +3220,8 @@ inline void launch_deltanet_conv_recurrent_t2(
 // QSA GPU Preparation & Indexer Pool/Scoring Kernels
 // ============================================================================
 
+// The draft needs only the key and value history when processing a prompt.
+template <bool KVOnly = false>
 inline void launch_qsa_qkv_rope_pack(
         sycl::queue & q,
         const float * q_full,
@@ -3233,7 +3236,8 @@ inline void launch_qsa_qkv_rope_pack(
         int32_t start_pos,
         int32_t n_tokens,
         int32_t qkv_stride = 0) {
-    constexpr int HEADS_PER_TOK = N_Q_HEADS + N_KV_HEADS + N_KV_HEADS;
+    constexpr int HEADS_PER_TOK = (KVOnly ? 0 : N_Q_HEADS) + 2 * N_KV_HEADS;
+    assert(!KVOnly || qkv_stride == 0);
     const int32_t total_heads = n_tokens * HEADS_PER_TOK;
     const size_t n_wgs = static_cast<size_t>((total_heads + SGS_PER_WG - 1) / SGS_PER_WG);
     const float theta_scale = sycl::pow(ROPE_FREQ_BASE, -2.0f / static_cast<float>(ROPE_DIM));
@@ -3247,7 +3251,7 @@ inline void launch_qsa_qkv_rope_pack(
             const int lid = static_cast<int>(sg.get_local_id()[0]);
 
             const int32_t t = gh / HEADS_PER_TOK;
-            const int32_t h = gh % HEADS_PER_TOK;
+            const int32_t h = gh % HEADS_PER_TOK + (KVOnly ? N_Q_HEADS : 0);
             const int32_t pos = start_pos + t;
 
             if (h < N_Q_HEADS) {
