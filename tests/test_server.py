@@ -186,6 +186,25 @@ def test_sparse_prefix(client, deterministic):
     print(f"Sparse prefix restored {cached(branch)} tokens and matched cold inference")
 
 
+def test_split_prefill(client, log):
+    # First prefill borrows the head across multiple batches. The next two
+    # requests only need the cached prefix or a short suffix.
+    history = [{"role": "user", "content": " note" * 4500 + "\nReply with exactly 271828."}]
+    before = os.fstat(log.fileno()).st_size
+    first = client.complete(history)
+    size = first["usage"]["prompt_tokens"]
+    assert 4096 < size < 4608 and output(first).strip() == "271828"
+    repeat = client.complete(history)
+    assert cached(repeat) == size and output(repeat) == output(first)
+    followup = history + [first["choices"][0]["message"], {"role": "user", "content": "Now reply with 314159."}]
+    result = client.complete(followup)
+    assert cached(result) >= size and output(result).strip() == "314159"
+    end = os.fstat(log.fileno()).st_size
+    restores = os.pread(log.fileno(), end - before, before).count(b"PREFILL: restored ")
+    assert restores == 1, restores
+    print("Bulk prefill restored the output head once, with no reload on short follow-ups")
+
+
 def test_adaptive_mtp(client):
     history = [
         {"role": "system", "content": "Each inventory number is followed by its description. " * 300},
@@ -306,6 +325,7 @@ def main():
     parser.add_argument("--vram-cache-mb", type=int, help="use 0 for deterministic GPU expert placement")
     parser.add_argument("--long", action="store_true", help="exercise sparse QSA and long tool-result checkpoints")
     parser.add_argument("--adaptive", action="store_true", help="exercise four-row MTP and fallback beyond the GPU KV stage")
+    parser.add_argument("--split-prefill", action="store_true", help="exercise GPU prefill workspace reuse")
     args = parser.parse_args()
 
     port = available_port()
@@ -317,8 +337,11 @@ def main():
         command.append("--mtp")
     if args.vram_cache_mb is not None:
         command.extend(["--vram-cache-mb", str(args.vram_cache_mb)])
-    client = Client(port, timeout=600 if args.long or args.adaptive else 90)
+    client = Client(port, timeout=600 if args.long or args.adaptive or args.split_prefill else 90)
     env = {**os.environ, "QWEN4_API_KEY": TEST_KEY}
+    if args.split_prefill:
+        command.extend(["--n-batch", "2048"])
+        env.update(QWEN4_SPLIT_PREFILL="1", QWEN4_SPLIT_REPORT="1")
     if args.adaptive:
         env.update(QWEN4_MTP_ADAPT_MARGIN="0", QWEN4_MTP_REPORT="1")
     with tempfile.TemporaryFile(mode="w+") as log:
@@ -337,6 +360,8 @@ def main():
             test_multilingual_cold_requests(client)
             test_chat(client)
             test_tools(client)
+            if args.split_prefill:
+                test_split_prefill(client, log)
             if args.adaptive:
                 test_adaptive_mtp(client)
             if args.long or args.adaptive:

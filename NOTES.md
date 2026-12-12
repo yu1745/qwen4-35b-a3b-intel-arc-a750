@@ -12,6 +12,38 @@ The commands below assume `QWEN4_MODEL_PATH` points to the first model shard.
 
 ## Current single-stream configuration
 
+### Experimental XMX prefill with a separate decode workspace
+
+This branch adapts B-22's [PR #1](https://github.com/yu1745/qwen4-35b-a3b-intel-arc-a750/pull/1)
+to the single-stream verifier. Large batches can use the space occupied by
+the Q6_K output matrix for their temporary activations. Before scoring
+the first token the loader restores the overwritten blocks from the mapped
+model. There is no second model process or snapshot file. Batches of 512
+tokens or fewer use the permanent workspace and do not overwrite the head.
+The verifier keeps its captured addresses, FP16 KV history, eight routed
+experts and full 248,320-token output. The draft can still use its shortlist.
+
+Run the experimental configuration on loopback with the original model.
+
+```sh
+QWEN4_SPLIT_PREFILL=1 QWEN4_QSA_CHUNK=128 QWEN4_MTP_SHORTLIST=2 \
+  QWEN4_PF_XMX_ROUTER=1 build/sycl/qwen4_server --device gpu \
+  --host 127.0.0.1 --max-ctx 262144 --n-batch 4096
+```
+
+Set `QWEN4_SPLIT_REPORT=1` to print the workspace size and reload time.
+The engine uses dedicated storage if the workspace exceeds the output
+tensor. `QWEN4_MTP_REPORT=1` also prints the verified pair count, accepted
+drafts, expert hits and slots for the standard GPU verification graph.
+The matrix router can change close top-8 decisions. Leave
+`QWEN4_PF_XMX_ROUTER` unset for the original FP32 router.
+
+To exercise multi-batch prefill, a prefix replay and a short follow-up,
+run `python3 tests/test_server.py build/sycl/qwen4_server --device gpu --split-prefill`.
+This checks that the output head is restored once across all three calls.
+
+### Single-stream defaults
+
 The HTTP server defaults to a 512-token prefill batch. Larger batches put
 more work on XMX but leave less VRAM for experts during decode. Dense
 projections consider XMX from 256 rows on sufficiently large grids. The

@@ -374,6 +374,8 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
             finish_inference.completed = result.finish != FinishReason::cancelled;
             return result;
         }
+        const bool report_pairs = gpu_draft && std::getenv("QWEN4_MTP_REPORT");
+        const auto initial = report_pairs ? gpu_.stats() : GpuStats{};
 #endif
         int32_t pending = -1;
         while (publish(next)) {
@@ -424,6 +426,25 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
                 if (!gpu_draft) std::copy_n(residuals_.data() + HC_DIM, HC_DIM, residuals_.data());
             }
         }
+#ifdef QWEN4_ENABLE_SYCL
+        if (report_pairs) {
+            const auto stats = gpu_.stats();
+            const auto windows = stats.verify_steps - initial.verify_steps;
+            // Before the final rollback a verified pair advances the state by
+            // two positions on acceptance and one position on rejection.
+            const int32_t kept = state_.n_pos - result.prompt_tokens;
+            if (windows && kept >= 0 && static_cast<uint64_t>(kept) >= windows &&
+                static_cast<uint64_t>(kept) <= 2 * windows) {
+                std::fprintf(stderr,
+                    "MTP input=%d pairs=%llu accepted=%llu hits=%llu lookups=%llu slots=%d timeouts=%llu\n",
+                    result.prompt_tokens, static_cast<unsigned long long>(windows),
+                    static_cast<unsigned long long>(kept - windows),
+                    static_cast<unsigned long long>(stats.moe_hits - initial.moe_hits),
+                    static_cast<unsigned long long>(stats.moe_lookups - initial.moe_lookups),
+                    stats.cache_slots, static_cast<unsigned long long>(stats.verify_timeouts - initial.verify_timeouts));
+            }
+        }
+#endif
         if (options.cache_prompt && pending >= 0) reject_second();
         if (result.finish == FinishReason::cancelled) history_.resize(last_prompt_size_);
         finish_inference.completed = result.finish != FinishReason::cancelled;
