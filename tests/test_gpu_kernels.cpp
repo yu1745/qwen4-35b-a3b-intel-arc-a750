@@ -5,6 +5,7 @@
 #include "output_t2_xmx.hpp"
 #include "moe_hit_fast.hpp"
 #include "moe_prefill_gpu.hpp"
+#include "moe_prefill_i8.hpp"
 #include "qsa_sparse_gpu.hpp"
 #include "hcfast.hpp"
 #include "hcnext.hpp"
@@ -1897,7 +1898,7 @@ int main(int argc, char ** argv) {
         test_batch_gemm("Stage 3 Batch Q6_K   [T=64]",  b0.hc_attn_up.data,          GGMLType::Q6_K,   HC_LOW_RANK, 256, 64);
         test_batch_gemm("Stage 3 Batch IQ4_XS [T=64]",  b0.ffn_gate_exps.data,       GGMLType::IQ4_XS, D_MODEL,     256, 64);
 
-        // 1b. XMX (joint_matrix fp16) prefill GEMM against the exact reference and the dp4a kernel,
+        // 1b. XMX prefill GEMM against the exact reference and the dp4a kernel,
         // with token and row counts that leave partial work-group tiles.
         auto test_xmx_gemm = [&](const char * label, const uint8_t * w_src, GGMLType wt, int32_t n_in, int32_t n_out, int32_t n_tok) {
             const size_t row_bytes = gpu::gpu_dense_row_bytes(wt, n_in);
@@ -1950,6 +1951,33 @@ int main(int argc, char ** argv) {
         test_xmx_gemm("Stage 3 XMX Q5_K   [T=133,R=260]", b0.attn_qkv_gate.data, GGMLType::Q5_K,   D_MODEL,     260, 133);
         test_xmx_gemm("Stage 3 XMX Q6_K   [T=133,R=260]", b0.hc_attn_up.data,    GGMLType::Q6_K,   HC_LOW_RANK, 260, 133);
         test_xmx_gemm("Stage 3 XMX IQ4_XS [T=133,R=260]", b0.ffn_gate_exps.data, GGMLType::IQ4_XS, D_MODEL,     260, 133);
+
+        // Cover the short M dimension and the partially populated final router tile.
+        auto test_float_xmx = [&]<GGMLType Type>(const char * name) {
+            constexpr int rows = 65, k = 128, cols = N_EXPERTS + 1;
+            std::vector<float> x(rows * k), w(cols * k), ref(rows * cols), got(rows * cols);
+            fill_pattern(x, 201);
+            fill_pattern(w, 202);
+            std::vector<uint16_t> bf16(w.size());
+            for (size_t i = 0; i < w.size(); ++i)
+                bf16[i] = static_cast<uint16_t>(sycl::bit_cast<uint32_t>(w[i]) >> 16);
+            const size_t bytes = gpu::gpu_dense_row_bytes(Type, k) * cols;
+            auto * dw = sycl::malloc_device<uint8_t>(bytes, q);
+            auto * dx = sycl::malloc_device<float>(x.size(), q);
+            auto * dy = sycl::malloc_device<float>(ref.size(), q);
+            if constexpr (Type == GGMLType::BF16) q.memcpy(dw, bf16.data(), bytes);
+            else q.memcpy(dw, w.data(), bytes);
+            q.memcpy(dx, x.data(), x.size() * sizeof(float));
+            gpu::launch_matmul(q, Type, dw, k, cols, dx, k, dy, cols, rows);
+            q.memcpy(ref.data(), dy, ref.size() * sizeof(float));
+            q.memset(dy, 0xff, ref.size() * sizeof(float));
+            gpu::launch_matmul_f32_xmx<Type>(q, dw, k, cols, dx, dy, cols, rows);
+            q.memcpy(got.data(), dy, got.size() * sizeof(float)).wait_and_throw();
+            all_ok &= check_pass(name, compare_f32(ref.data(), got.data(), got.size()), 0.99999, 1e-3);
+            sycl::free(dw, q); sycl::free(dx, q); sycl::free(dy, q);
+        };
+        test_float_xmx.template operator()<GGMLType::BF16>("Stage 3 XMX BF16 [T=65,R=257]");
+        test_float_xmx.template operator()<GGMLType::F32>("Stage 3 XMX F32 [T=65,R=257]");
 
         // 2. Zero-spill DeltaNet Prefill (T=64) vs sequential per-token ref
         {
@@ -2179,6 +2207,28 @@ int main(int argc, char ** argv) {
                 const bool packed_exact = std::memcmp(reference_hidden.data(), packed_hidden.data(), hidden_bytes) == 0;
                 std::printf("  [%s] Stage 3 MoE packed XMX vs fused XMX (bit-exact)\n", packed_exact ? "PASS" : "FAIL");
                 all_ok &= packed_exact;
+                auto test_i8 = [&]<int TM>(const char * label) {
+                    std::vector<gpu::PrefillBucketTile> tiles;
+                    int32_t offset = 0;
+                    constexpr int width = 32 * TM;
+                    for (int e = 0; e < 4; ++e) {
+                        for (int t = 0; t < ms[e]; t += width) {
+                            tiles.push_back({d_ep + e * EXP_TOTAL_BYTES, offset + t, std::min(width, ms[e] - t)});
+                        }
+                        offset += ms[e];
+                    }
+                    auto * dt = sycl::malloc_device<gpu::PrefillBucketTile>(tiles.size(), q);
+                    q.memcpy(dt, tiles.data(), tiles.size() * sizeof(gpu::PrefillBucketTile));
+                    q.memset(d_hidq, 0, hidden_bytes);
+                    q.memset(d_texp_pf, 0, p_te.size() * sizeof(float));
+                    gpu::launch_moe_pf_gate_up_xmx_i8<TM>(q, dt, tiles.size(), d_tl, d_xq, d_hidq);
+                    gpu::launch_moe_pf_down_xmx_i8<TM>(q, dt, tiles.size(), d_tl, d_sl, d_hidq, d_texp_pf);
+                    q.memcpy(xmx_te.data(), d_texp_pf, p_te.size() * sizeof(float)).wait_and_throw();
+                    all_ok &= check_pass(label, compare_f32(p_te.data(), xmx_te.data(), p_te.size()), 0.9999, 1e-3);
+                    sycl::free(dt, q);
+                };
+                test_i8.template operator()<1>("Stage 3 MoE INT8 XMX 32 vs DP4A");
+                test_i8.template operator()<2>("Stage 3 MoE INT8 XMX 64 vs DP4A");
                 sycl::free(packed_a, q); sycl::free(packed_b, q);
                 sycl::free(d_xmx_tiles, q);
                 sycl::free(d_t8, q); sycl::free(d_texp_pf, q);

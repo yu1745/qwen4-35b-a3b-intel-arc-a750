@@ -4,6 +4,7 @@
 #include "gpu_kernels.hpp"
 #include "qsa_sparse_gpu.hpp"
 #include "moe_prefill_gpu.hpp"
+#include "moe_prefill_i8.hpp"
 #include "gemv_fast2.hpp"
 #include "gemv_next.hpp"
 #include "gemv_t2.hpp"
@@ -4790,12 +4791,17 @@ struct Qwen4GpuEngine::Impl {
             gpu::fast::launch_matmul_q8_1_t1_fast<W>(q_compute, w, n_in, n_out, x_q8, y);
         }
     }
-    // Single-token BF16 GEMV (PLE key/value, indexer): the streaming kernel for one row.
+    // PLE key/value and indexer projections. Only bulk prefill uses the matrix path.
     void bf16_t1(const uint8_t * w, int32_t n_in, int32_t n_out, const float * x, int32_t x_stride,
                  float * y, int32_t y_stride, int32_t n_tokens) {
         if (n_tokens == 1 && x_stride == n_in && y_stride == n_out && !fast_disabled("bf16")) {
             gpu::fastnext::launch_matmul_bf16_t1_fast(
                 q_compute, reinterpret_cast<const uint16_t *>(w), n_in, n_out, x, y);
+            return;
+        }
+        static const bool no_xmx = std::getenv("QWEN4_NO_BF16_XMX") != nullptr;
+        if (n_tokens >= 64 && x_stride == n_in && n_in % gpu::XMX_KS == 0 && !no_xmx && !gpu::xmx_disabled()) {
+            gpu::launch_matmul_f32_xmx<GGMLType::BF16>(q_compute, w, n_in, n_out, x, y, y_stride, n_tokens);
             return;
         }
         gpu::launch_matmul(q_compute, GGMLType::BF16, w, n_in, n_out, x, x_stride, y, y_stride, n_tokens);
@@ -5186,10 +5192,9 @@ struct Qwen4GpuEngine::Impl {
 
         gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
             q_compute, dl.attn_q, D_MODEL, TOTAL_QKV_ROW, d_hc_mixed_q8, d_qsa_qkv_raw, TOTAL_QKV_ROW, n_tokens, verify_pair);
-        gpu::launch_matmul(q_compute, GGMLType::BF16, dl.indexer_q_proj, D_MODEL, IDX_HEADS * IDX_DIM,
-                           d_hc_mixed, D_MODEL, d_idx_q, IDX_HEADS * IDX_DIM, n_tokens);
-        gpu::launch_matmul(q_compute, GGMLType::BF16, dl.indexer_k_proj, D_MODEL, IDX_DIM,
-                           d_hc_mixed, D_MODEL, d_idx_k_raw, IDX_DIM, n_tokens);
+        bf16_t1(dl.indexer_q_proj, D_MODEL, IDX_HEADS * IDX_DIM, d_hc_mixed, D_MODEL,
+                d_idx_q, IDX_HEADS * IDX_DIM, n_tokens);
+        bf16_t1(dl.indexer_k_proj, D_MODEL, IDX_DIM, d_hc_mixed, D_MODEL, d_idx_k_raw, IDX_DIM, n_tokens);
 
         const size_t q_bytes  = static_cast<size_t>(n_tokens) * N_Q_HEADS * HEAD_DIM * sizeof(float);
         const size_t kv_bytes = static_cast<size_t>(n_tokens) * KV_RAW_ROWS * sizeof(uint16_t);
@@ -5719,9 +5724,14 @@ struct Qwen4GpuEngine::Impl {
         return enabled;
     }
 
+    static bool moe_i8_enabled() {
+        static const bool enabled = std::getenv("QWEN4_NO_MOE_I8_XMX") == nullptr;
+        return enabled && moe_xmx_enabled();
+    }
+
     static bool moe_xmx_prepare_enabled() {
         const char * value = std::getenv("QWEN4_MOE_XMX_PREP");
-        return moe_xmx_enabled() && (!value || std::strcmp(value, "0") != 0);
+        return moe_xmx_enabled() && !moe_i8_enabled() && (!value || std::strcmp(value, "0") != 0);
     }
 
     void moe_prefill_layer(int32_t il, int32_t n_tokens) {
@@ -5729,12 +5739,19 @@ struct Qwen4GpuEngine::Impl {
         const auto & dl = d_layers[il];
         const auto & lw = weights->layers[il];
         const bool expert_xmx = n_tokens >= gpu::XMX_PREFILL_MIN_ROWS && moe_xmx_enabled();
+        const bool expert_i8 = expert_xmx && moe_i8_enabled();
         const bool prof = opts.profile;
         const auto tr0 = std::chrono::steady_clock::now();
 
-        // 1. Fused router (256 experts + 1 shared gate) -> top8 -> DP4A Shared Expert
-        gpu::launch_matmul(q_compute, GGMLType::F32, dl.ffn_gate_inp, D_MODEL, N_EXPERTS + 1,
-                           d_hc_mixed, D_MODEL, d_moe_logits, N_EXPERTS + 1, n_tokens);
+        // The router has 257 rows. Rounding FP32 inputs to half can change a top-8 tie.
+        static const bool router_xmx = env_int("QWEN4_PF_XMX_ROUTER", 0) != 0;
+        if (router_xmx && n_tokens >= 64 && !gpu::xmx_disabled()) {
+            gpu::launch_matmul_f32_xmx<GGMLType::F32>(q_compute, dl.ffn_gate_inp, D_MODEL, N_EXPERTS + 1,
+                                                       d_hc_mixed, d_moe_logits, N_EXPERTS + 1, n_tokens);
+        } else {
+            gpu::launch_matmul(q_compute, GGMLType::F32, dl.ffn_gate_inp, D_MODEL, N_EXPERTS + 1,
+                               d_hc_mixed, D_MODEL, d_moe_logits, N_EXPERTS + 1, n_tokens);
+        }
         gpu::launch_moe_router_top8_pack_ctrl(
             q_compute, d_moe_logits, nullptr, d_top_idx, d_top_w, nullptr,
             n_tokens, N_EXPERTS + 1, d_shexp_gate_logit);
@@ -5881,7 +5898,7 @@ struct Qwen4GpuEngine::Impl {
         // read the same routing lists and write to the original expert slots.
         constexpr int PF_TILE = 8;
         struct TileRange {
-            int32_t begin, xmx_end, end;
+            int32_t begin, wide_end, xmx_end, end;
             gpu::MoeXmxPrepGroup prep;
         };
         std::vector<gpu::PrefillBucketTile> expert_tiles;
@@ -5889,6 +5906,25 @@ struct Qwen4GpuEngine::Impl {
         auto append_tile_range = [&](const std::vector<BucketPlan> & plans, int32_t first, int32_t last, bool prepare) {
             const int32_t begin = static_cast<int32_t>(expert_tiles.size());
             gpu::MoeXmxPrepGroup prep;
+            if (expert_i8) {
+                // Group tiles by width without changing their token or expert offsets.
+                auto emit = [&](int width) {
+                    for (int32_t i = first; i < last; ++i) {
+                        const auto & plan = plans[i];
+                        for (int t = 0; t < plan.count;) {
+                            const int remaining = plan.count - t;
+                            const int tile = gpu::moe_prefill_tile_width(remaining);
+                            const int take = std::min(tile, remaining);
+                            if (tile == width) expert_tiles.push_back({plan.gpu_ptr, plan.offset + t, take});
+                            t += take;
+                        }
+                    }
+                    return static_cast<int32_t>(expert_tiles.size());
+                };
+                const int32_t wide_end = emit(gpu::MOE_PF_XMX_TILE64);
+                const int32_t xmx_end = emit(gpu::MOE_PF_XMX_TILE32);
+                return TileRange{begin, wide_end, xmx_end, emit(PF_TILE), prep};
+            }
             auto append_tiles = [&](bool use_xmx, int tile_tokens) {
                 for (int32_t i = first; i < last; ++i) {
                     const auto & plan = plans[i];
@@ -5909,7 +5945,7 @@ struct Qwen4GpuEngine::Impl {
             const int32_t xmx_end = static_cast<int32_t>(expert_tiles.size());
             append_tiles(false, PF_TILE);
             if (xmx_end - begin > gpu::MOE_XMX_PREP_TILES) prep.count = 0;
-            return TileRange{begin, xmx_end, static_cast<int32_t>(expert_tiles.size()), prep};
+            return TileRange{begin, begin, xmx_end, static_cast<int32_t>(expert_tiles.size()), prep};
         };
         const auto cached_range = append_tile_range(cached_plans, 0, static_cast<int32_t>(cached_plans.size()), false);
         std::vector<TileRange> stream_ranges;
@@ -5946,15 +5982,28 @@ struct Qwen4GpuEngine::Impl {
         auto launch_expert_tiles = [&](const TileRange & range) {
             const int32_t xmx_count = range.xmx_end - range.begin;
             const auto * xmx_tiles = d_bucket_tiles + range.begin;
-            if (range.prep.count) {
+            if (expert_i8) {
+                auto launch = [&]<int TM>(int32_t first, int32_t last) {
+                    if (first == last) return;
+                    auto * tiles = d_bucket_tiles + first;
+                    gpu::launch_moe_pf_gate_up_xmx_i8<TM>(q_compute, tiles, last - first,
+                        d_tok_list, d_hc_mixed_q8, d_moe_hid_q8);
+                    gpu::launch_moe_pf_down_xmx_i8<TM>(q_compute, tiles, last - first,
+                        d_tok_list, d_slot_list, d_moe_hid_q8, d_tok_exp);
+                };
+                launch.template operator()<2>(range.begin, range.wide_end);
+                launch.template operator()<1>(range.wide_end, range.xmx_end);
+            } else if (range.prep.count) {
                 gpu::launch_moe_xmx_pack_b(q_compute, range.prep, d_moe_xmx_b);
                 gpu::launch_moe_gate_up_xmx<true>(q_compute, xmx_tiles, xmx_count, d_tok_list, d_hc_mixed_q8,
                                                  d_moe_hid_q8, d_moe_xmx_a, d_moe_xmx_b, range.prep);
             } else {
                 gpu::launch_moe_gate_up_xmx(q_compute, xmx_tiles, xmx_count, d_tok_list, d_hc_mixed_q8, d_moe_hid_q8);
             }
-            gpu::launch_moe_pf_down<16, gpu::MOE_XMX_TOKENS>(
-                q_compute, xmx_tiles, xmx_count, d_tok_list, d_slot_list, d_moe_hid_q8, d_tok_exp);
+            if (!expert_i8) {
+                gpu::launch_moe_pf_down<16, gpu::MOE_XMX_TOKENS>(
+                    q_compute, xmx_tiles, xmx_count, d_tok_list, d_slot_list, d_moe_hid_q8, d_tok_exp);
+            }
 
             const int32_t dp4a_count = range.end - range.xmx_end;
             const auto * dp4a_tiles = d_bucket_tiles + range.xmx_end;
@@ -6710,13 +6759,7 @@ struct Qwen4GpuEngine::Impl {
             q_compute, d_mtp.attn_k, D_MODEL, width, d_hc_mixed_q8, k, width, n);
         gpu::launch_matmul_q8_1_batch<GGMLType::Q5_K>(
             q_compute, d_mtp.attn_v, D_MODEL, width, d_hc_mixed_q8, v, width, n);
-        if (n >= 64) {
-            gpu::launch_matmul_f32_xmx<GGMLType::BF16>(
-                q_compute, d_mtp.indexer_k_proj, D_MODEL, IDX_DIM, d_hc_mixed, d_idx_k_raw, IDX_DIM, n);
-        } else {
-            gpu::launch_matmul(q_compute, GGMLType::BF16, d_mtp.indexer_k_proj, D_MODEL, IDX_DIM,
-                               d_hc_mixed, D_MODEL, d_idx_k_raw, IDX_DIM, n);
-        }
+        bf16_t1(d_mtp.indexer_k_proj, D_MODEL, IDX_DIM, d_hc_mixed, D_MODEL, d_idx_k_raw, IDX_DIM, n);
         gpu::launch_qsa_qkv_rope_pack<true>(q_compute, nullptr, k, v, nullptr, d_mtp.attn_k_norm,
             nullptr, nullptr, d_qsa_k_scratch, d_qsa_v_scratch, start, n);
 
