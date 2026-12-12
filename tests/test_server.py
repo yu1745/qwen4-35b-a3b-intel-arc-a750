@@ -340,7 +340,7 @@ def main():
     client = Client(port, timeout=600 if args.long or args.adaptive or args.split_prefill else 90)
     env = {**os.environ, "QWEN4_API_KEY": TEST_KEY}
     if args.split_prefill:
-        command.extend(["--n-batch", "2048"])
+        command.extend(["--n-batch", "3072"])
         env.update(QWEN4_SPLIT_PREFILL="1", QWEN4_SPLIT_REPORT="1")
     if args.adaptive:
         env.update(QWEN4_MTP_ADAPT_MARGIN="0", QWEN4_MTP_REPORT="1")

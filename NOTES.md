@@ -28,7 +28,7 @@ Run the experimental configuration on loopback with the original model.
 ```sh
 QWEN4_SPLIT_PREFILL=1 QWEN4_QSA_CHUNK=128 QWEN4_MTP_SHORTLIST=2 \
   QWEN4_PF_XMX_ROUTER=1 build/sycl/qwen4_server --device gpu \
-  --host 127.0.0.1 --max-ctx 262144 --n-batch 4096
+  --host 127.0.0.1 --max-ctx 262144 --n-batch 3072
 ```
 
 Set `QWEN4_SPLIT_REPORT=1` to print the workspace size and reload time.
@@ -37,15 +37,45 @@ tensor. `QWEN4_MTP_REPORT=1` also prints the verified pair count, accepted
 drafts, expert hits and slots for the standard GPU verification graph.
 The matrix router can change close top-8 decisions. Leave
 `QWEN4_PF_XMX_ROUTER` unset for the original FP32 router.
+`QWEN4_SPLIT_PREFILL` only controls workspace reuse. For the original
+prefill kernels, use the baseline build at `cb42725`.
 
 To exercise multi-batch prefill, a prefix replay and a short follow-up,
 run `python3 tests/test_server.py build/sycl/qwen4_server --device gpu --split-prefill`.
 This checks that the output head is restored once across all three calls.
 
+On the A750 with i915 and warm model files, both builds kept 2,754 trunk
+expert slots at a context capacity of 262,144. The split build restored
+about 300 MB of output weights once per long prompt. The reported first
+token latency includes this cost.
+
+| HTTP workload | Build and batch | Runs | Initial prefill tok/s | Mean first token s | Decode tok/s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 21K Agent | main, 512 | 2 | 374.77 | 56.43 | 80.73 |
+| 21K Agent | split, 3072 | 2 | 766.30 | 27.62 | 82.54 |
+| 73K follow-up | main, 512 | 1 | 330.93 | 220.57 | 72.52 |
+| 73K follow-up | split, 3072 | 2 | 643.66 | 113.48 | 73.58 |
+
+Each 21K run used the same first request and six follow-up questions.
+Decode covers the six follow-ups, with 127 token intervals each. The two
+builds continued from their own answers. The last two follow-ups averaged
+0.83 and 0.41 tok/s slower with split prefill. The 73K run used the same
+two prompts on both builds, with 72,939 and 72,947 tokens, and counted
+both responses through their natural stops. The second answer averaged
+72.12 tok/s with split prefill and 72.22 tok/s on main. Rates use total
+tokens or intervals divided by total phase time. At 4,096 rows the split build
+reached 797.37 tok/s prefill but only 74.51 tok/s on 21K follow-ups.
+
+As a separate check, both decoders resumed the same main checkpoints
+and produced matching token IDs, expert hits and MTP acceptances over
+128 and 384 output tokens. Throughput differed by +1.1% and -0.46%
+respectively across two runs per build. A change in the prefill
+arithmetic can still change a greedy continuation and its throughput.
+
 ### Single-stream defaults
 
-The HTTP server defaults to a 512-token prefill batch. Larger batches put
-more work on XMX but leave less VRAM for experts during decode. Dense
+The HTTP server defaults to a 512-token prefill batch. Without workspace
+reuse, larger batches can leave less VRAM for experts during decode. Dense
 projections consider XMX from 256 rows on sufficiently large grids. The
 MoE scheduler can also run XMX on large expert buckets. Set
 `QWEN4_MOE_XMX=0` to disable that path or `QWEN4_NO_XMX=1` to disable
