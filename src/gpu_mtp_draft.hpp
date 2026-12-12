@@ -42,6 +42,162 @@ static_assert(MTP_EXPERT_BYTES == 2162688);
 
 inline constexpr int ARGMAX_CHUNKS = 256;
 
+inline constexpr int MTP_BUCKETS = VOCAB_SIZE / SG_SIZE;
+inline constexpr int MTP_KEEP = 4;
+inline constexpr int SIGN_GROUP = 128;
+inline constexpr int SIGN_WORDS = D_MODEL / 32;
+inline constexpr int SIGN_CANDIDATES = VOCAB_SIZE / SIGN_GROUP * MTP_KEEP;
+static_assert(VOCAB_SIZE % SG_SIZE == 0 && D_MODEL == 2048);
+static_assert(SIGN_WORDS == 4 * SG_SIZE && SIGN_CANDIDATES * SG_SIZE % WG_SIZE == 0);
+
+template<int Group = SG_SIZE>
+inline void launch_mtp_select_candidates(sycl::queue &queue, float *scores, int32_t *candidates) {
+    constexpr int buckets = VOCAB_SIZE / Group;
+    constexpr int slots = Group / SG_SIZE;
+    static_assert(VOCAB_SIZE % Group == 0 && Group % SG_SIZE == 0);
+    queue.parallel_for(sycl::nd_range<1>(buckets * SG_SIZE, 64),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+            const auto group = item.get_sub_group();
+            const int lane = group.get_local_linear_id();
+            const int bucket = item.get_global_id(0) / SG_SIZE;
+            float values[slots];
+            static_for<slots>([&](auto slot) {
+                const int token = (slot * SG_SIZE + lane) * buckets + bucket;
+                values[slot] = sycl::isnan(scores[token]) ? -INFINITY : scores[token];
+                scores[token] = -INFINITY;
+            });
+            static_for<MTP_KEEP>([&](auto index) {
+                constexpr int rank = decltype(index)::value;
+                float value = -INFINITY;
+                int selected = Group;
+                static_for<slots>([&](auto slot) {
+                    if (!sycl::isnan(values[slot]) && (selected == Group || values[slot] > value)) {
+                        selected = slot * SG_SIZE + lane;
+                        value = values[slot];
+                    }
+                });
+                const float peak = sycl::reduce_over_group(group, value, sycl::maximum<float>());
+                const int winner = sycl::reduce_over_group(group, value == peak ? selected : Group, sycl::minimum<int>());
+                if (lane == 0) candidates[bucket * MTP_KEEP + rank] = winner * buckets + bucket;
+                static_for<slots>([&](auto slot) {
+                    if (winner == slot * SG_SIZE + lane) values[slot] = NAN;
+                });
+            });
+        });
+}
+
+inline void launch_mtp_pack_signs(sycl::queue &queue, const uint8_t *weights, uint32_t *packed, float *scales) {
+    queue.parallel_for(sycl::nd_range<1>(VOCAB_SIZE * SIGN_WORDS, SIGN_WORDS),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+            const int row = item.get_group(0);
+            const int part = item.get_local_id(0);
+            const auto *block = weights + (row * (D_MODEL / 256) + part / 8) * fast::DecQ6_K::BLK_BYTES;
+            const auto *low = block + 64 * ((part / 4) % 2) + 32 * (part % 2);
+            const auto *high = block + 128 + 32 * ((part / 4) % 2);
+            const auto *coeff = reinterpret_cast<const int8_t *>(block + 192) + 2 * (part % 8);
+            const float delta = load_f16(rd32(block + 208), 0);
+            uint32_t signs = 0;
+            int magnitude = 0;
+            for (int index = 0; index < 32; ++index) {
+                int code = (low[index] >> (4 * ((part / 2) % 2))) & 15;
+                code |= ((high[index] >> (2 * (part % 4))) & 3) << 4;
+                const int value = (code - 32) * coeff[index / 16];
+                magnitude += sycl::abs(value);
+                signs |= uint32_t(delta * value >= 0) << (8 * (index % 4) + index / 4);
+            }
+            packed[row * SIGN_WORDS + part] = signs;
+            const float norm = sycl::reduce_over_group(item.get_group(), sycl::fabs(delta) * magnitude, sycl::plus<float>());
+            if (part == 0) scales[row] = norm / D_MODEL;
+        });
+}
+
+inline void launch_mtp_sign_scores(sycl::queue &queue, const uint32_t *packed, const float *scales,
+                                   const BlockQ8_1 *input, float *scores) {
+    constexpr int rows = 2;
+    queue.parallel_for(sycl::nd_range<1>(VOCAB_SIZE * SG_SIZE / rows, WG_SIZE),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+            const auto group = item.get_sub_group();
+            const int lane = group.get_local_linear_id();
+            const int first = item.get_global_id(0) / SG_SIZE * rows;
+            sycl::uint4 values[rows];
+            float result[rows]{};
+            static_for<rows>([&](auto offset) {
+                values[offset] = reinterpret_cast<const sycl::uint4 *>(packed)[(first + offset) * SG_SIZE + lane];
+            });
+            static_for<4>([&](auto part) {
+                const auto &activation = input[4 * lane + part];
+                static_for<rows>([&](auto offset) {
+                    const uint32_t bits = values[offset][part];
+                    int sum = 0;
+                    static_for<8>([&](auto slot) {
+                        sum = fast::dp4a_ss((bits >> slot) & 0x01010101u, activation.qs[slot], sum);
+                    });
+                    result[offset] += 2.0f * activation.d * sum - activation.s;
+                });
+            });
+            static_for<rows>([&](auto offset) {
+                const float value = sycl::reduce_over_group(group, result[offset], sycl::plus<float>());
+                if (lane == 0) scores[first + offset] = value * scales[first + offset];
+            });
+        });
+}
+
+inline void launch_mtp_rescore(sycl::queue &queue, const uint8_t *weights, const BlockQ8_1 *input,
+                               float *scores, const int32_t *candidates) {
+    using Decoder = fast::DecQ6_K;
+    queue.parallel_for(sycl::nd_range<1>(SIGN_CANDIDATES * SG_SIZE, WG_SIZE),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+            const auto group = item.get_sub_group();
+            const int lane = group.get_local_linear_id();
+            const int token = candidates[item.get_global_id(0) / SG_SIZE];
+            const auto *row = weights + token * (D_MODEL / 256) * Decoder::BLK_BYTES;
+            uint32_t values[2][Decoder::NLOAD];
+            static_for<2>([&](auto half) {
+                const int block = lane / 4 + half * 4;
+                Decoder::load(row + block * Decoder::BLK_BYTES, lane % 4, values[half]);
+            });
+            float sum = 0;
+            static_for<2>([&](auto half) {
+                const int block = lane / 4 + half * 4;
+                float dot = Decoder::compute(values[half], row + block * Decoder::BLK_BYTES, lane % 4, input + block * Decoder::XBLK);
+                dot += sycl::select_from_group(group, dot, lane ^ 1);
+                dot += sycl::select_from_group(group, dot, lane ^ 2);
+                if (lane % 4 == 0) sum += dot;
+            });
+            sum = sycl::reduce_over_group(group, sum, sycl::plus<float>());
+            if (lane == 0) scores[token] = sum;
+        });
+}
+
+template<bool Finish>
+inline void launch_mtp_head_half(sycl::queue &queue, const uint8_t *weights, const BlockQ8_1 *input,
+                                 float *scores, float *partials, const int32_t *candidates) {
+    using Decoder = fast::DecQ6_K;
+    constexpr int rows = Finish ? MTP_BUCKETS * MTP_KEEP : VOCAB_SIZE;
+    queue.parallel_for(sycl::nd_range<1>(rows * SG_SIZE, WG_SIZE),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+            const auto group = item.get_sub_group();
+            const int lane = group.get_local_linear_id();
+            const int row = item.get_global_id(0) / SG_SIZE;
+            const int token = Finish ? candidates[row] : row;
+            const int part = lane / 4;
+            const int quarter = lane % 4;
+            const int block = part + (Finish ? 4 : 0);
+            const auto *weight = weights + (token * 8 + block) * Decoder::BLK_BYTES;
+            uint32_t packed[Decoder::NLOAD];
+            Decoder::load(weight, quarter, packed);
+            float dot = Decoder::compute(packed, weight, quarter, input + block * Decoder::XBLK);
+            dot += sycl::select_from_group(group, dot, lane ^ 1);
+            dot += sycl::select_from_group(group, dot, lane ^ 2);
+            if (quarter == 0) {
+                if constexpr (Finish) dot += partials[token * 4 + part];
+                else partials[token * 4 + part] = dot;
+            }
+            const float total = sycl::reduce_over_group(group, quarter == 0 ? dot : 0.0f, sycl::plus<float>());
+            if (lane == 0) scores[token] = total;
+        });
+}
+
 inline void launch_mtp_argmax(sycl::queue & q, const float * logits, TopKEntry * winners) {
     q.parallel_for(sycl::nd_range<1>(ARGMAX_CHUNKS * WG_SIZE, WG_SIZE),
         [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
@@ -250,34 +406,55 @@ inline void launch_mtp_rmsnorm_row(
     });
 }
 
-// ---------------------------------------------------------------------------
-// Quantize `n_rows` contiguous float rows of length `n_in` (multiple of 32) to BlockQ8_1.
-// One sub-group (16 lanes x 2 floats) per 32-element block.
-// ---------------------------------------------------------------------------
-inline void launch_mtp_quantize_rows_q8_1(
-        sycl::queue & q,
-        const float * x,
-        BlockQ8_1 * x_q8,
-        int32_t n_in,
-        int32_t n_rows) {
-    const int32_t total_blks = n_rows * (n_in / 32);
-    const size_t n_wgs = static_cast<size_t>((total_blks + SGS_PER_WG - 1) / SGS_PER_WG);
-    q.parallel_for(
-        sycl::nd_range<1>(n_wgs * WG_SIZE, WG_SIZE),
-        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
-            auto sg = item.get_sub_group();
-            const int32_t blk = static_cast<int32_t>(item.get_global_id(0)) / SG_SIZE;
-            if (blk >= total_blks) return;
-            const int lid = static_cast<int>(sg.get_local_id()[0]);
-            const float * src = x + static_cast<size_t>(blk) * 32;
-            quantize_block_q8_1_sg16(sg, lid, src[lid * 2], src[lid * 2 + 1], x_q8 + blk);
-        });
+inline void launch_mtp_prepare_eh_q8(
+        sycl::queue & queue, const float * embeddings, const float * residuals,
+        const float * embedding_norm, const float * hidden_norm, BlockQ8_1 * output, int tokens) {
+    constexpr int threads = 256;
+    constexpr int blocks = D_MODEL / 32;
+    constexpr int groups = threads / SG_SIZE;
+    static_assert(D_MODEL % threads == 0 && blocks % groups == 0);
+    queue.submit([&](sycl::handler & handler) {
+        sycl::local_accessor<float, 1> partial(groups, handler);
+        handler.parallel_for(sycl::nd_range<1>(tokens * (HC_MULT + 1) * threads, threads),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+                const int group = item.get_group(0);
+                const int token = group / (HC_MULT + 1);
+                const int stream = group % (HC_MULT + 1);
+                const bool embedding = stream == HC_MULT;
+                const int row = token * HC_MULT + (embedding ? 0 : stream);
+                const int thread = item.get_local_id(0);
+                const auto subgroup = item.get_sub_group();
+                const int lane = thread % SG_SIZE;
+                const int part = thread / SG_SIZE;
+                const float * values = embedding ? embeddings + token * D_MODEL : residuals + row * D_MODEL;
+                const float * norm = embedding ? embedding_norm : hidden_norm + stream * D_MODEL;
+                BlockQ8_1 * out = output + (2 * row + int(!embedding)) * blocks;
+                float square = 0.0f;
+                static_for<D_MODEL / threads>([&](auto offset) {
+                    const float value = values[thread + offset * threads];
+                    square = sycl::fma(value, value, square);
+                });
+                square = sycl::reduce_over_group(subgroup, square, sycl::plus<float>());
+                if (lane == 0) partial[part] = square;
+                sycl::group_barrier(item.get_group());
+                float sum = 0.0f;
+                static_for<groups>([&](auto offset) { sum += partial[offset]; });
+                const float inv = sycl::rsqrt(sum * (1.0f / D_MODEL) + RMS_EPS);
+                static_for<blocks / groups>([&](auto offset) {
+                    const int block = part + offset * groups;
+                    const int column = block * 32 + lane * 2;
+                    const auto value = *reinterpret_cast<const sycl::float2 *>(values + column);
+                    const auto weight = *reinterpret_cast<const sycl::float2 *>(norm + column);
+                    const float left = sycl::fma(value.x(), weight.x(), 0.0f) * inv;
+                    const float right = sycl::fma(value.y(), weight.y(), 0.0f) * inv;
+                    quantize_block_q8_1_sg16(subgroup, lane, left, right, out + block);
+                });
+            });
+    });
 }
 
 // ---------------------------------------------------------------------------
 // Batched eh_proj: Q5_K [D_MODEL][2*D_MODEL] . eh_q8[NROWS][2*D_MODEL/32]
-// Reads each Q5_K weight block and unpacks its 5-bit quants/scales ONCE for all
-// NROWS (4 for n_tokens=1, 8 for n_tokens=2) stream rows using dp4a_ss.
 // ---------------------------------------------------------------------------
 template <int NROWS>
 inline void launch_mtp_eh_proj_q5_k_q8_batch(
@@ -289,14 +466,15 @@ inline void launch_mtp_eh_proj_q5_k_q8_batch(
     constexpr int NB     = K / 256;                // 16 Q5_K blocks/row
     constexpr int XT     = K / 32;                 // 128 BlockQ8_1 per row
     constexpr size_t RB  = static_cast<size_t>(NB) * Q5K_ROW_BYTES;
-    constexpr int WG     = 128;                    // 8 SGs/WG
-    constexpr int TPR    = 2;                      // 2 SGs per output row -> 8 blocks/SG
-    constexpr int GS     = 2;                      // 2 passes of 4 blocks per SG
-    constexpr int RWG    = (WG / SG_SIZE) / TPR;   // 4 output rows/WG
+    static_assert(NROWS == HC_MULT || NROWS == 2 * HC_MULT);
+    constexpr int GS = 2;
+    constexpr int RWG = 2;
+    constexpr int groups = 1 + NROWS / 2;
+    constexpr int WG = RWG * groups * SG_SIZE;
     const size_t n_wgs   = static_cast<size_t>((D_MODEL + RWG - 1) / RWG);
 
     q.submit([&](sycl::handler & h) {
-        sycl::local_accessor<float, 1> slm(sycl::range<1>(RWG * TPR * NROWS), h);
+        sycl::local_accessor<float, 1> slm(sycl::range<1>(RWG * groups * 2), h);
         h.parallel_for(
             sycl::nd_range<1>(n_wgs * WG, WG),
             [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
@@ -304,18 +482,22 @@ inline void launch_mtp_eh_proj_q5_k_q8_batch(
                 const int lz       = static_cast<int>(item.get_local_id(0));
                 const int lid      = lz & 15;
                 const int sg_in_wg = lz >> 4;
-                const int local_r  = sg_in_wg / TPR;
-                const int tpr      = sg_in_wg % TPR;
+                const int local_r  = sg_in_wg / groups;
+                const int part     = sg_in_wg % groups;
+                const int base     = local_r * groups * 2;
+                const bool embedding = part == 0;
+                const int first = embedding ? 0 : (part - 1) * 2;
+                const int stride = embedding ? NROWS - HC_MULT : 1;
                 const int row      = static_cast<int>(item.get_group(0)) * RWG + local_r;
                 const int m        = lid >> 2;  // block within 4-block group
                 const int ql       = lid & 3;   // 2 dwords (8 values) per sub-block
 
-                float acc[NROWS]{};
+                float acc[2]{};
                 if (row < D_MODEL) {
                     const uint8_t * row_w = w + static_cast<size_t>(row) * RB;
                     static_for<GS>([&](auto sc) {
                         constexpr int s = decltype(sc)::value;
-                        const int blk_i = tpr * 8 + 4 * s + m;
+                        const int blk_i = (embedding ? 0 : 8) + 4 * s + m;
                         const uint8_t * bp = row_w + static_cast<size_t>(blk_i) * Q5K_ROW_BYTES;
                         uint32_t v[fast::Dec2Q5_K::NLOAD];
                         fast::Dec2Q5_K::load(bp, ql, v);
@@ -343,9 +525,9 @@ inline void launch_mtp_eh_proj_q5_k_q8_batch(
                             const int32_t qhi1 = static_cast<int32_t>(((qs1 >> 4) & 0x0F0F0F0Fu) | (hc1 << 4));
                             const float cl = d * static_cast<float>(scl);
                             const float ch = d * static_cast<float>(sch);
-                            static_for<NROWS>([&](auto tc) {
+                            static_for<2>([&](auto tc) {
                                 constexpr int t = decltype(tc)::value;
-                                const BlockQ8_1 * xt = xb_base + static_cast<size_t>(t) * XT;
+                                const BlockQ8_1 * xt = xb_base + (first + t * stride) * XT;
                                 const sycl::uint2 xl = *reinterpret_cast<const sycl::uint2 *>(&xt[jl].qs[2 * ql]);
                                 const sycl::uint2 xh = *reinterpret_cast<const sycl::uint2 *>(&xt[jh].qs[2 * ql]);
                                 const int32_t il = dp4a_ss(qlo0, static_cast<int32_t>(xl.x()),
@@ -357,9 +539,9 @@ inline void launch_mtp_eh_proj_q5_k_q8_batch(
                             });
                         });
                         if (ql == 0) {
-                            static_for<NROWS>([&](auto tc) {
+                            static_for<2>([&](auto tc) {
                                 constexpr int t = decltype(tc)::value;
-                                const BlockQ8_1 * xt = xb_base + static_cast<size_t>(t) * XT;
+                                const BlockQ8_1 * xt = xb_base + (first + t * stride) * XT;
                                 float mn_acc = 0.0f;
                                 static_for<8>([&](auto jc) {
                                     constexpr int j = decltype(jc)::value;
@@ -373,17 +555,14 @@ inline void launch_mtp_eh_proj_q5_k_q8_batch(
                     });
                 }
 
-                static_for<NROWS>([&](auto tc) {
+                static_for<2>([&](auto tc) {
                     constexpr int t = decltype(tc)::value;
                     const float tot = sycl::reduce_over_group(sg, acc[t], sycl::plus<float>());
-                    if (lid == 0) slm[(local_r * TPR + tpr) * NROWS + t] = tot;
+                    if (lid == 0) slm[base + part * 2 + t] = tot;
                 });
                 sycl::group_barrier(item.get_group());
-                if (tpr == 0 && lid < NROWS && row < D_MODEL) {
-                    const int t = lid;
-                    float sum = 0.0f;
-                    static_for<TPR>([&](auto uc) { sum += slm[(local_r * TPR + decltype(uc)::value) * NROWS + t]; });
-                    y[static_cast<size_t>(t) * D_MODEL + row] = sum;
+                if (embedding && lid < NROWS && row < D_MODEL) {
+                    y[static_cast<size_t>(lid) * D_MODEL + row] = slm[base + lid / HC_MULT] + slm[base + 2 + lid];
                 }
             });
     });

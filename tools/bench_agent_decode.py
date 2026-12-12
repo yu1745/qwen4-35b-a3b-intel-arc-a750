@@ -129,7 +129,7 @@ def run(args):
     previous_size = 0
     mismatches = []
     with args.output.open("x", buffering=1) as output:
-        tiers = ["21k", "33k"]
+        tiers = ["21k"] if args.only_21k or args.quick else ["21k", "33k"]
         if args.include_64k:
             tiers.append("64k")
         for tier in tiers:
@@ -146,13 +146,12 @@ def run(args):
                                    inventory(270, "integrations/")),
                     {"role": "user", "content": "从集成包和之前的清单各取具体例子，写至少六段面向维护者的中文测试说明。直接写正文。"},
                 ])
-            modes = ["greedy"] * 6 if args.greedy_only else ["greedy", "sampling"] * 3
-            rates = {mode: [] for mode in modes}
-            for i, mode in enumerate(["warmup"] + modes):
+            rates = []
+            for i in range(2 if args.quick else 7):
+                mode = "greedy" if i else "warmup"
                 if i:
                     messages.append({"role": "user", "content": QUESTIONS[(i - 1) % len(QUESTIONS)]})
-                sampling = mode == "sampling"
-                request.update(temperature=0.8 if sampling else 0, top_p=0.9 if sampling else 1, seed=2027)
+                request.update(temperature=0, top_p=1, seed=2027)
                 tag = f"{tier}-{i}-{mode}"
                 row = {"tag": tag, **complete(url, request)}
                 if row["input"] < 20480 or row["cached"] < previous_size:
@@ -169,10 +168,10 @@ def run(args):
                 messages.append({"role": "assistant", "content": answer})
                 output.write(json.dumps(row, ensure_ascii=False) + "\n")
                 if i:
-                    rates[mode].append(row["decode"])
+                    rates.append(row["decode"])
                 print(f"{tag}  {row['cached']}/{row['input']} cached  {row['ttft']:.3f} s  {row['decode']:.2f} tok/s",
                       flush=True)
-            print(tier, {mode: statistics.median(values) for mode, values in rates.items()}, flush=True)
+            print(tier, {"greedy": statistics.median(rates)}, flush=True)
         if args.branch:
             branch = first_request()
             branch["messages"][-1]["content"] = "直接输出数字 271828，不要解释，也不要调用工具。"
@@ -195,7 +194,10 @@ if __name__ == "__main__":
     parser.add_argument("--url", default="http://127.0.0.1:8000")
     parser.add_argument("--output", required=True, type=Path, help="new JSONL file for individual turns")
     parser.add_argument("--reference", type=Path, help="feed the recorded answers back to both servers for a paired comparison")
-    parser.add_argument("--include-64k", action="store_true", help="extend the same conversation with another tool result")
+    tiers = parser.add_mutually_exclusive_group()
+    tiers.add_argument("--quick", action="store_true", help="run the 21K warmup and just the first greedy request")
+    tiers.add_argument("--only-21k", action="store_true", help="stop after the first seven requests")
+    tiers.add_argument("--include-64k", action="store_true", help="extend the same conversation with another tool result")
     parser.add_argument("--branch", action="store_true", help="retry from the first tool result after the last tier")
-    parser.add_argument("--greedy-only", action="store_true", help="send every turn with temperature zero")
+    parser.add_argument("--greedy-only", action="store_true", help="accepted for compatibility, greedy mode is always used")
     run(parser.parse_args())

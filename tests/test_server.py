@@ -6,6 +6,7 @@ import concurrent.futures
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import tempfile
@@ -41,7 +42,7 @@ class Client:
             return json.load(response)
 
     def complete(self, messages, **options):
-        body = {"model": MODEL_ID, "messages": messages, "temperature": 0, "max_tokens": 12, **options}
+        body = {"model": MODEL_ID, "messages": messages, "max_tokens": 12, **options}
         with self.open("/v1/chat/completions", body) as response:
             if not body.get("stream"):
                 return json.load(response)
@@ -93,21 +94,20 @@ def test_chat(client):
 
     system = {"role": "system", "content": "Give brief, direct answers in the user's language."}
     messages = [system, {"role": "user", "content": [{"type": "text", "text": "Say hello world."}]}]
+    client.expect_error(400, chat_path, {"messages": messages, "temperature": "hot"})
 
     first = client.complete(messages)
-    repeat = client.complete(messages)
+    repeat = client.complete(messages, temperature=0)
     assert first["object"] == "chat.completion" and output(first)
     assert cached(first) == 0
     assert cached(repeat) == first["usage"]["prompt_tokens"]
     assert output(first) == output(repeat)
-    # A completion budget larger than the remaining context is capped, not rejected; the short
-    # answer ends at end-of-turn long before the cap. (Its text is not compared: greedy decode
-    # depends on which experts the VRAM cache holds, and this answer has a near tie.)
     capped = client.complete(messages, max_completion_tokens=262144)
     assert output(capped) and capped["choices"][0]["finish_reason"] == "stop"
     assert capped["usage"]["prompt_tokens"] + capped["usage"]["completion_tokens"] <= 8192
 
-    chunks = client.complete(messages, stream=True, stream_options={"include_usage": True})
+    chunks = client.complete(messages, stream=True, stream_options={"include_usage": True},
+                             temperature=2, top_p=0.95, seed=91, frequency_penalty=2, presence_penalty=2)
     assert chunks[0]["choices"][0]["delta"]["role"] == "assistant"
     assert all(event["id"] == chunks[0]["id"] for event in chunks)
     assert chunks[-2]["choices"][0]["finish_reason"] == repeat["choices"][0]["finish_reason"]
@@ -128,15 +128,13 @@ def test_chat(client):
     assert 0 < cached(warm) < warm["usage"]["prompt_tokens"] and cached(cold) == 0
     assert output(warm) == output(cold)
 
-    options = {"max_completion_tokens": 6, "cache_prompt": False}
-    greedy = client.complete(branch, **options)
-    for temperature in (0.8, "hot"):
-        ignored_sampling = client.complete(
-            branch, temperature=temperature, top_p=0.9, presence_penalty=2.0,
-            frequency_penalty=2.0, seed=123, **options,
-        )
-        assert output(ignored_sampling) == output(greedy)
-        assert ignored_sampling["usage"]["completion_tokens"] == greedy["usage"]["completion_tokens"] <= 6
+    greedy = client.complete(branch, temperature=0, max_completion_tokens=6)
+    compatible = client.complete(branch, temperature=2, top_p=1, seed=123, presence_penalty=-2,
+                                 frequency_penalty=-2, max_completion_tokens=6)
+    assert output(compatible) == output(greedy)
+    assert compatible["usage"]["completion_tokens"] <= 6
+    for name, value in (("seed", -1), ("top_p", 2), ("presence_penalty", 3), ("frequency_penalty", -3)):
+        assert client.expect_error(400, chat_path, {"messages": messages, name: value})["param"] == name
 
     thinking = client.complete(branch, reasoning_effort="low", max_tokens=8)
     thinking_message = thinking["choices"][0]["message"]
@@ -153,7 +151,7 @@ def test_chat(client):
     after_disconnect = client.complete(messages)
     fresh = client.complete(messages, cache_prompt=False)
     assert output(after_disconnect) == output(fresh)
-    print("HTTP, SSE, auth, stop sequences, greedy decoding, concurrency, disconnect and prefix reuse passed")
+    print("HTTP, SSE, auth, stop sequences, greedy-only decoding, concurrency, disconnect and prefix reuse passed")
 
 
 def test_multilingual_cold_requests(client):
@@ -181,13 +179,32 @@ def test_sparse_prefix(client, deterministic):
     assert 2052 < cached(branch) < first["usage"]["prompt_tokens"]
     assert output(branch) and output(cold)
     if not deterministic:
-        # With the expert cache on, a prefill places small expert buckets on the CPU or the GPU
-        # depending on what earlier requests left in VRAM, so the restored prefix and the cold
-        # run are not bit-identical; the comparison needs --vram-cache-mb 0.
+        # A warm expert cache can change the placement of nearly tied experts.
         print(f"Sparse prefix restored {cached(branch)} tokens")
         return
     assert output(branch) == output(cold)
     print(f"Sparse prefix restored {cached(branch)} tokens and matched cold inference")
+
+
+def test_adaptive_mtp(client):
+    history = [
+        {"role": "system", "content": "Each inventory number is followed by its description. " * 300},
+        {"role": "user", "content": "Count from one to one hundred in English, with a comma between words."},
+    ]
+    first = client.complete(history, max_tokens=31)
+    prompt_size = first["usage"]["prompt_tokens"]
+    assert 2052 < prompt_size < 4096 - 64
+    assert first["usage"]["completion_tokens"] == 31
+    continuation = history + [first["choices"][0]["message"], {"role": "user", "content": "Continue counting."}]
+    warm = client.complete(continuation, max_tokens=13)
+    assert cached(warm) >= prompt_size + 27
+    cold = client.complete(continuation, max_tokens=13, cache_prompt=False)
+    assert output(warm) == output(cold)
+    stopped = client.complete(history, max_tokens=31, stop=[output(first)[:8]])
+    assert output(stopped) == "" and stopped["choices"][0]["finish_reason"] == "stop"
+    retry = client.complete(history, max_tokens=31)
+    assert cached(retry) == prompt_size and output(retry) == output(first)
+    print("Adaptive verification, partial final window, stop and prompt reuse passed")
 
 
 def test_agent_branch_cache(client):
@@ -247,6 +264,32 @@ def test_tools(client):
     assert json.loads(calls[0]["function"]["arguments"]) == {"table": "007", "limit": 2}, calls
     assert events[-2]["choices"][0]["finish_reason"] == "tool_calls"
     assert events[-1]["usage"]["completion_tokens"] > 0
+
+    streamed = client.complete(messages, stream=True, stream_options={"include_usage": True}, **options)
+    calls = [tool for event in streamed for choice in event["choices"]
+             for tool in choice["delta"].get("tool_calls", [])]
+    assert len(calls) == 1
+    usage = streamed[-1]["usage"]
+    assistant = {"role": "assistant", "content": "".join(
+        choice["delta"].get("content", "") for event in streamed for choice in event["choices"]
+    ), "tool_calls": calls}
+    followup = messages + [assistant, {"role": "tool", "tool_call_id": calls[0]["id"],
+                                       "content": "The secret code is 421619."}]
+    warm = client.complete(followup, **options)
+    assert cached(warm) >= usage["prompt_tokens"] + usage["completion_tokens"] - 2
+    cold = client.complete(followup, cache_prompt=False, **options)
+    assert cached(cold) == 0 and output(warm) == output(cold)
+    print(f"Streamed tool follow-up reused {cached(warm)} of {warm['usage']['prompt_tokens']} tokens")
+
+    retry = client.complete(messages, **options)
+    assert cached(retry) == 0
+    changed = retry["choices"][0]["message"]
+    changed_call = changed["tool_calls"][0]
+    changed_call["function"]["arguments"] = json.dumps({"table": "008", "limit": 2})
+    fork = client.complete(messages + [changed, {"role": "tool", "tool_call_id": changed_call["id"],
+                                                 "content": "The secret code is 314159."}], **options)
+    assert cached(fork) == retry["usage"]["prompt_tokens"]
+    assert output(fork).strip() == "314159"
     client.expect_error(400, "/v1/chat/completions", {"messages": messages, "tool_choice": "required"})
     assert client.expect_error(400, "/v1/chat/completions", {"messages": [
         {"role": "tool", "tool_call_id": "missing", "content": "orphan result"}
@@ -262,19 +305,22 @@ def main():
     parser.add_argument("--mtp", action="store_true")
     parser.add_argument("--vram-cache-mb", type=int, help="use 0 for deterministic GPU expert placement")
     parser.add_argument("--long", action="store_true", help="exercise sparse QSA and long tool-result checkpoints")
+    parser.add_argument("--adaptive", action="store_true", help="exercise four-row MTP and fallback beyond the GPU KV stage")
     args = parser.parse_args()
 
     port = available_port()
     command = [str(args.binary.resolve()), "--port", str(port), "--model-id", MODEL_ID,
-               "--device", args.device, "--max-ctx", "8192", "--qsa-ctx", "2048"]
+               "--device", args.device, "--max-ctx", "8192", "--qsa-ctx", "4096" if args.adaptive else "2048"]
     if args.model:
         command.extend(["--model", args.model])
-    if args.mtp:
+    if args.mtp or args.adaptive:
         command.append("--mtp")
     if args.vram_cache_mb is not None:
         command.extend(["--vram-cache-mb", str(args.vram_cache_mb)])
-    client = Client(port, timeout=600 if args.long else 90)
+    client = Client(port, timeout=600 if args.long or args.adaptive else 90)
     env = {**os.environ, "QWEN4_API_KEY": TEST_KEY}
+    if args.adaptive:
+        env.update(QWEN4_MTP_ADAPT_MARGIN="0", QWEN4_MTP_REPORT="1")
     with tempfile.TemporaryFile(mode="w+") as log:
         server = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env=env)
         try:
@@ -291,9 +337,17 @@ def main():
             test_multilingual_cold_requests(client)
             test_chat(client)
             test_tools(client)
-            if args.long:
-                test_sparse_prefix(client, args.vram_cache_mb == 0)
+            if args.adaptive:
+                test_adaptive_mtp(client)
+            if args.long or args.adaptive:
+                test_sparse_prefix(client, args.device == "cpu" or args.vram_cache_mb == 0)
                 test_agent_branch_cache(client)
+            if args.adaptive:
+                log.seek(0)
+                windows = [tuple(map(int, match)) for match in re.findall(
+                    r"MTP input=(\d+) pairs=(\d+) wide=(\d+) full_wide=(\d+)", log.read())]
+                assert any(wide and full for _, _, wide, full in windows)
+                assert any(size > 4096 and pairs and not wide for size, pairs, wide, _ in windows)
         except Exception:
             log.seek(0)
             print(log.read())

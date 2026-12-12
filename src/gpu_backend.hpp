@@ -4,6 +4,7 @@
 #include "model.hpp"
 #include "state.hpp"
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -18,6 +19,7 @@ struct GpuOptions {
     // Sparse GPU decode reads the remaining rows from pinned host pages.
     int32_t qsa_ctx = DEFAULT_QSA_CTX;
     size_t vram_cache_mb = 4480;
+    int32_t threads = 0;
     bool profile = false;
     // Device-timestamp timeline (event profiling on barrier markers, no extra syncs).
     bool trace = false;
@@ -103,7 +105,7 @@ struct GpuStats {
     double promo_dma_ms = 0.0;        // swap thread: submit -> copy landed, summed
     double promo_queue_ms = 0.0;      // swap thread: memcpy submits
     uint64_t promo_calls = 0, promo_ring = 0, promo_freq = 0, promo_slot = 0, promo_done = 0;
-    uint32_t promo_k = 0;             // current promotion threshold (adaptive unless QWEN4_PROMO_K)
+    uint32_t promo_k = 0;             // current promotion threshold (adaptive at QWEN4_PROMO_K=0)
     // CPU experts in the decode host loop (graph path), by number of misses in the layer:
     // microseconds of moe_cpu_subset_f32 and how many layers.
     double moe_cpu_us[3] = {0.0, 0.0, 0.0};   // 1 miss, 2 misses, 3 or more
@@ -125,6 +127,13 @@ struct GpuStats {
     double verify_qsa_selfcheck_scale = 0.0;
     uint32_t bridge_errors = 0;
     double bridge_busy_ms = 0.0;
+};
+
+struct MtpWindow {
+    std::array<int32_t, 4> tokens{};
+    int32_t width = 2;
+    int32_t kept = 1;
+    int32_t next = -1;
 };
 
 class Qwen4GpuEngine {
@@ -163,11 +172,16 @@ public:
     // shared_prefix counts rows from the last successful sync that still belong to this
     // prompt. With the default of zero the caller can supply an unrelated draft state.
     bool mtp_draft_sync(const QsaLayerState & st, int32_t pos, int32_t shared_prefix = 0);
+    void mtp_draft_download(QsaLayerState & target, int32_t from, int32_t pos, float * last_residual);
     // Draft from one or two tokens and their trunk residual rows (HC_DIM floats per row).
     // Pass nullptr immediately after verification to reuse its residuals on the device.
     // Returns a proposal id, -1 on failure, or -2 if the step would exceed max_ctx.
     int32_t mtp_draft_step(const int32_t * tokens, const float * residuals,
                            int32_t n_tokens);
+    bool adaptive_mtp() const;
+    MtpWindow mtp_verify_window(Qwen4State & state, const int32_t * pending, int32_t count,
+                                const float * residuals, int32_t remaining);
+    void mtp_commit_window(Qwen4State & state, const MtpWindow & window, bool finished);
 
     GpuStats stats() const;
     std::string device_name() const;

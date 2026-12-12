@@ -252,6 +252,7 @@ int main(int argc, char ** argv) {
             gopts.max_batch = use_mtp ? std::max(n_batch, 2) : n_batch;
             gopts.qsa_ctx = qsa_ctx;
             gopts.vram_cache_mb = vram_cache_mb;
+            gopts.threads = threads_explicit ? threads : 0;
             gopts.profile = use_profile;
             gopts.trace = use_trace;
             gopts.routing_dump_path = routing_dump_path;

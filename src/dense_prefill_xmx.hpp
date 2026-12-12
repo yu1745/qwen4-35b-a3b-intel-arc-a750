@@ -118,9 +118,10 @@ inline void decode_sub32(const uint8_t * row_ptr, int32_t kb32, float (&w)[32]) 
 } // namespace xmx_detail
 
 inline constexpr int XMX_KS   = 64;  // k per SLM step
+inline constexpr int XMX_PREFILL_MIN_ROWS = 256;
 
 // Batched (prefill) launches of launch_matmul_q8_1_batch take this path for chunks of at least
-// 128 tokens whose grid fills the GPU; short chunks and narrow outputs (few work-groups over a
+// XMX_PREFILL_MIN_ROWS tokens whose grid fills the GPU; short chunks and narrow outputs (few work-groups over a
 // long k loop) are faster on the dp4a kernel. A token's result therefore depends slightly on the
 // size of its chunk, as the CPU/GPU placement of its experts already does. QWEN4_NO_XMX=1 keeps
 // every launch on dp4a.
@@ -133,7 +134,7 @@ template <GGMLType WType>
 inline bool xmx_matmul_wanted(int32_t n_out, int32_t n_tokens) {
     if constexpr (WType == GGMLType::Q8_0 || WType == GGMLType::Q4_K || WType == GGMLType::Q5_K ||
                   WType == GGMLType::Q6_K || WType == GGMLType::IQ4_XS) {
-        if (n_tokens < 128 || xmx_disabled()) return false;
+        if (n_tokens < XMX_PREFILL_MIN_ROWS || xmx_disabled()) return false;
         const int64_t wgs = static_cast<int64_t>((n_out + 63) / 64) * ((n_tokens + 127) / 128);
         return wgs >= 64;
     } else {

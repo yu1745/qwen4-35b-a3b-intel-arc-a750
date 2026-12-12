@@ -66,10 +66,10 @@ inline void launch_hc_combine_rmsnorm_f32_batch(
                             if (fv != 0u) break;
                         }
                         slm_flag[0] = fv;
-                        // One stream of the first token that waits reports the shared timeout.
-                        if (s == 0 && (tok == 0 || (plan && plan[0].miss_count == 0))) {
-                            if (spins_out) host_flag_store(spins_out, i + 1);
-                            if (tmo_out)   host_flag_store(tmo_out, (i == wait_bound) ? 1u : 0u);
+                        if (s == 0 && (NT == 4 || tok == 0 || (plan && plan[0].miss_count == 0))) {
+                            const int slot = NT == 4 ? tok : 0;
+                            if (spins_out) host_flag_store(spins_out + slot, i + 1);
+                            if (tmo_out)   host_flag_store(tmo_out + slot, (i == wait_bound) ? 1u : 0u);
                         }
                     }
                     sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
@@ -218,6 +218,7 @@ inline void launch_hc_down_f32(
 
 // Two-token variant: the same Q8 weight row is loaded once and used for both xn rows.
 // Keeps HC_WG = 256 so the floating-point reduction order matches single-token launch_hc_down_f32.
+template<int Pairs = 1>
 inline void launch_hc_down_f32_t2(
         sycl::queue & q,
         const uint8_t * w_down_inject,
@@ -237,10 +238,12 @@ inline void launch_hc_down_f32_t2(
         sycl::local_accessor<float, 1> slm0(sycl::range<1>(TPR), h);
         sycl::local_accessor<float, 1> slm1(sycl::range<1>(TPR), h);
         h.parallel_for(
-            sycl::nd_range<1>(static_cast<size_t>(down_rows) * HC_WG, HC_WG),
+            sycl::nd_range<1>(static_cast<size_t>(Pairs) * down_rows * HC_WG, HC_WG),
             [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
                 auto sg = item.get_sub_group();
-                const int32_t row = static_cast<int32_t>(item.get_group(0));
+                const int32_t group = static_cast<int32_t>(item.get_group(0));
+                const int32_t row = Pairs == 1 ? group : group % down_rows;
+                const int32_t offset = Pairs == 1 ? 0 : 2 * (group / down_rows);
                 const int tid   = static_cast<int>(item.get_local_id(0));
                 const int tpr   = tid / SG_SIZE;
                 const int lid   = tid % SG_SIZE;
@@ -265,8 +268,8 @@ inline void launch_hc_down_f32_t2(
                     constexpr int s = decltype(sc)::value;
                     const int32_t blk = 4 * s + m;
                     const int32_t xoff = (tpr * 4 * GS + blk) * 32 + 8 * qq;
-                    const auto * x0 = reinterpret_cast<const sycl::float4 *>(xn0 + xoff);
-                    const auto * x1 = reinterpret_cast<const sycl::float4 *>(xn1 + xoff);
+                    const auto * x0 = reinterpret_cast<const sycl::float4 *>(xn0 + offset * HC_DIM + xoff);
+                    const auto * x1 = reinterpret_cast<const sycl::float4 *>(xn1 + offset * HC_DIM + xoff);
                     const sycl::float4 lo0 = x0[0], hi0 = x0[1];
                     const sycl::float4 lo1 = x1[0], hi1 = x1[1];
                     float t0 = 0.0f, t1 = 0.0f;
@@ -303,11 +306,11 @@ inline void launch_hc_down_f32_t2(
                     const float val0 = sum0 * (1.0f / static_cast<float>(HC_MULT));
                     const float val1 = sum1 * (1.0f / static_cast<float>(HC_MULT));
                     if (row < HC_LOW_RANK) {
-                        lo_silu0[row] = silu_dev(val0);
-                        lo_silu1[row] = silu_dev(val1);
+                        lo_silu0[offset * HC_LOW_RANK + row] = silu_dev(val0);
+                        lo_silu1[offset * HC_LOW_RANK + row] = silu_dev(val1);
                     } else if (has_inject && inject_out0 && inject_out1) {
-                        inject_out0[row - HC_LOW_RANK] = val0;
-                        inject_out1[row - HC_LOW_RANK] = val1;
+                        inject_out0[offset * HC_MULT + row - HC_LOW_RANK] = val0;
+                        inject_out1[offset * HC_MULT + row - HC_LOW_RANK] = val1;
                     }
                 }
             });

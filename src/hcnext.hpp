@@ -342,7 +342,7 @@ inline void launch_hc_up_stream_mix_f32_fast(
                     constexpr int o = decltype(oc)::value;
                     const uint8_t * blk = w_up + static_cast<size_t>(m * D_MODEL + d0 + o) * UP_ROW_BYTES;
                     if constexpr (UpType == GGMLType::Q6_K) {
-                        static_for<13>([&](auto ac) { constexpr int a = decltype(ac)::value; v[o][a] = rd32(blk + 16 * a + 4 * qq); });
+                        static_for<12>([&](auto ac) { constexpr int a = decltype(ac)::value; v[o][a] = rd32(blk + 16 * a + 4 * qq); });
                         v[o][13] = rd32(blk + 208);
                         static_for<4>([&](auto ic) { constexpr int i = decltype(ic)::value; sw[o][i] = rd32(blk + 192 + 4 * i); });
                     } else {
@@ -356,24 +356,8 @@ inline void launch_hc_up_stream_mix_f32_fast(
                 if constexpr (UP_LO_SLM) sycl::group_barrier(item.get_group());   // lo is staged
 
                 // the lo slice, shared by every output of this sub-group
-                float x[8][8];
                 float xq[2][32];
-                if constexpr (UpType == GGMLType::Q6_K) {
-                    if constexpr (UP_NOX) {
-                        static_for<8>([&](auto bc) {
-                            constexpr int sb = decltype(bc)::value;
-                            static_for<8>([&](auto ic) { constexpr int i = decltype(ic)::value; x[sb][i] = 1.0f + 0.01f * (float)(i + sb); });
-                        });
-                    } else {
-                        static_for<8>([&](auto bc) {
-                            constexpr int sb = decltype(bc)::value;
-                            *reinterpret_cast<sycl::float4 *>(x[sb]) =
-                                *reinterpret_cast<const sycl::float4 *>(lo_src + 32 * sb + 4 * qq);
-                            *reinterpret_cast<sycl::float4 *>(x[sb] + 4) =
-                                *reinterpret_cast<const sycl::float4 *>(lo_src + 32 * sb + 16 + 4 * qq);
-                        });
-                    }
-                } else {
+                if constexpr (UpType != GGMLType::Q6_K) {
                     static_for<2>([&](auto bc) {
                         constexpr int b = decltype(bc)::value;
                         if constexpr (UP_NOX) {
@@ -398,6 +382,16 @@ inline void launch_hc_up_stream_mix_f32_fast(
                             constexpr int hh = (j >> 1) & 1;
                             constexpr int jlo = 4 * (j >> 2) + hh, jhi = jlo + 2;
                             constexpr int slo = (j & 4) ? j + 4 : j, shi = slo + 4;
+                            auto activation = [&](int block) {
+                                if constexpr (UP_NOX) {
+                                    const float base = static_cast<float>(block + 4 * (j & 1));
+                                    return 1.0f + 0.01f * (base + sycl::float4(0.f, 1.f, 2.f, 3.f));
+                                } else {
+                                    return *reinterpret_cast<const sycl::float4 *>(
+                                        lo_src + 32 * block + 4 * qq + 16 * (j & 1));
+                                }
+                            };
+                            const sycl::float4 left = activation(jlo), right = activation(jhi);
                             const uint32_t ql = v[o][j], qh = v[o][8 + 2 * (j >> 2) + (j & 1)];
                             const float sclo = dw * static_cast<float>(sc_i8(sw[o][slo >> 2], slo & 3));
                             const float schi = dw * static_cast<float>(sc_i8(sw[o][shi >> 2], shi & 3));
@@ -406,8 +400,8 @@ inline void launch_hc_up_stream_mix_f32_fast(
                                 constexpr int i = decltype(ic)::value;
                                 const uint32_t lo_b = ((ql >> (8 * i)) & 0x0Fu) | (((qh >> (8 * i)) & (hh ? 0x0Cu : 0x03u)) << (hh ? 2 : 4));
                                 const uint32_t hi_b = ((ql >> (8 * i + 4)) & 0x0Fu) | (((qh >> (8 * i + (hh ? 2 : 0))) & 0x30u));
-                                tl = sycl::fma(static_cast<float>(static_cast<int32_t>(lo_b) - 32), x[jlo][4 * (j & 1) + i], tl);
-                                th = sycl::fma(static_cast<float>(static_cast<int32_t>(hi_b) - 32), x[jhi][4 * (j & 1) + i], th);
+                                tl = sycl::fma(static_cast<float>(static_cast<int32_t>(lo_b) - 32), left[i], tl);
+                                th = sycl::fma(static_cast<float>(static_cast<int32_t>(hi_b) - 32), right[i], th);
                             });
                             acc = sycl::fma(sclo, tl, acc);
                             acc = sycl::fma(schi, th, acc);

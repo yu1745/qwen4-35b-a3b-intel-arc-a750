@@ -1,6 +1,7 @@
 #include "quant.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <omp.h>
@@ -597,21 +598,34 @@ static inline int nearest_int_ggml(float fval) {
     return (i & 0x007fffff) - 0x00400000;
 }
 
+static inline float first_signed_peak_q8_K(const float * input) {
+    const __m256 sign = _mm256_set1_ps(-0.0f);
+    __m256 peaks[4]{};
+    for (int offset = 0; offset < 256; offset += 32) {
+        for (int lane = 0; lane < 4; ++lane) {
+            const auto magnitudes = _mm256_andnot_ps(sign, _mm256_loadu_ps(input + offset + lane * 8));
+            peaks[lane] = _mm256_max_ps(magnitudes, peaks[lane]);
+        }
+    }
+    const auto peak = _mm256_max_ps(_mm256_max_ps(peaks[0], peaks[1]), _mm256_max_ps(peaks[2], peaks[3]));
+    __m128 lower = _mm_max_ps(_mm256_extractf128_ps(peak, 1), _mm256_castps256_ps128(peak));
+    lower = _mm_max_ps(lower, _mm_movehl_ps(lower, lower));
+    const auto maximum = _mm256_broadcastss_ps(_mm_max_ss(lower, _mm_movehdup_ps(lower)));
+    for (int offset = 0; offset < 256; offset += 8) {
+        const auto magnitudes = _mm256_andnot_ps(sign, _mm256_loadu_ps(input + offset));
+        const unsigned matches = _mm256_movemask_ps(_mm256_cmp_ps(magnitudes, maximum, _CMP_EQ_OQ));
+        if (matches) return input[offset + std::countr_zero(matches)];
+    }
+    return 0.0f;
+}
+
 void quantize_row_q8_K(const float * x, BlockQ8_K * y, int64_t k) {
     assert(k % 256 == 0);
     const int64_t nb = k / 256;
 
     for (int64_t i = 0; i < nb; ++i) {
-        float max_val = 0.0f;
-        float amax = 0.0f;
-        for (int j = 0; j < 256; ++j) {
-            const float ax = std::fabs(x[j]);
-            if (ax > amax) {
-                amax = ax;
-                max_val = x[j];
-            }
-        }
-        if (amax == 0.0f) {
+        const float max_val = first_signed_peak_q8_K(x);
+        if (max_val == 0.0f) {
             y[i].d = 0.0f;
             std::memset(y[i].qs, 0, sizeof(y[i].qs));
             std::memset(y[i].bsums, 0, sizeof(y[i].bsums));

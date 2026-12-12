@@ -10,8 +10,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <omp.h>
-#include <random>
-#include <span>
 #include <stdexcept>
 
 namespace qwen4 {
@@ -25,102 +23,19 @@ double tokens_per_second(int32_t tokens, Clock::time_point started) {
     return tokens / std::max(seconds, 1e-9);
 }
 
-class Sampler {
-public:
-    explicit Sampler(const GenerateOptions & options)
-        : options_(options), rng_(options.seed ? *options.seed : std::random_device{}()) {
-        if (options.frequency_penalty != 0.0 || options.presence_penalty != 0.0) {
-            counts_.resize(VOCAB_SIZE);
+int32_t greedy_token(const std::vector<float> & logits) {
+    int32_t best = -1;
+    float maximum = -INFINITY;
+    for (int32_t id = 0; id < VOCAB_SIZE; ++id) {
+        const float value = logits[id];
+        if (std::isfinite(value) && value > maximum) {
+            best = id;
+            maximum = value;
         }
     }
-
-    bool plain_greedy() const { return options_.temperature == 0.0 && counts_.empty(); }
-
-    void accept(int32_t id) {
-        if (!counts_.empty()) ++counts_[id];
-    }
-
-    int32_t sample(const std::vector<float> & logits) {
-        auto adjusted = [&](int32_t id) {
-            double value = logits[id];
-            if (!counts_.empty() && counts_[id] > 0) {
-                value -= options_.presence_penalty + options_.frequency_penalty * counts_[id];
-            }
-            return value;
-        };
-        int32_t best = -1;
-        double maximum = -INFINITY;
-        for (int32_t id = 0; id < VOCAB_SIZE; ++id) {
-            const double value = adjusted(id);
-            if (std::isfinite(value) && value > maximum) {
-                best = id;
-                maximum = value;
-            }
-        }
-        if (best < 0) throw std::runtime_error("the model returned no finite token scores");
-        if (options_.temperature == 0.0) return best;
-
-        candidates_.resize(VOCAB_SIZE);
-#pragma omp parallel for schedule(static)
-        for (int32_t id = 0; id < VOCAB_SIZE; ++id) {
-            const double value = adjusted(id);
-            const double weight = std::isfinite(value)
-                ? std::exp((value - maximum) / options_.temperature) : 0.0;
-            candidates_[id] = {weight, id};
-        }
-        // Keep the original ID order for the probability sum and the seeded draw.
-        const auto positive_end = std::remove_if(candidates_.begin(), candidates_.end(),
-                                                  [](const auto & token) { return token.weight == 0.0; });
-        std::span<WeightedToken> tokens(candidates_.begin(), positive_end);
-        double total = 0.0;
-        for (const auto & token : tokens) total += token.weight;
-        if (options_.top_p < 1.0) {
-            const auto higher = [](const auto & a, const auto & b) {
-                if (a.weight != b.weight) return a.weight > b.weight;
-                return a.id < b.id;
-            };
-            const double cutoff = options_.top_p * total;
-            total = 0.0;
-            size_t keep = 0;
-            // Most nuclei fit in the first block. Order more candidates only when their
-            // mass is needed, preserving the full sort's tie-break and summation order.
-            constexpr size_t first_block = 64;
-            size_t block = first_block;
-            do {
-                const size_t end = std::min(keep + block, tokens.size());
-                auto first = tokens.begin() + keep;
-                auto middle = tokens.begin() + end;
-                if (block == first_block) {
-                    std::partial_sort(first, middle, tokens.end(), higher);
-                } else {
-                    if (middle != tokens.end()) std::nth_element(first, middle, tokens.end(), higher);
-                    std::sort(first, middle, higher);
-                }
-                do {
-                    total += tokens[keep++].weight;
-                } while (keep < end && total < cutoff);
-                block *= 8;
-            } while (keep < tokens.size() && total < cutoff);
-            tokens = tokens.first(keep);
-        }
-        double choice = std::generate_canonical<double, 53>(rng_) * total;
-        for (const auto & token : tokens) {
-            choice -= token.weight;
-            if (choice < 0.0) return token.id;
-        }
-        return tokens.back().id;
-    }
-
-private:
-    struct WeightedToken {
-        double weight;
-        int32_t id;
-    };
-    const GenerateOptions & options_;
-    std::mt19937_64 rng_;
-    std::vector<int32_t> counts_;
-    std::vector<WeightedToken> candidates_;
-};
+    if (best < 0) throw std::runtime_error("the model returned no finite token scores");
+    return best;
+}
 
 } // namespace
 
@@ -137,6 +52,7 @@ ServeSession::ServeSession(const ServeOptions & opts)
             gpu_opts.max_batch = opts.mtp ? std::max(opts.batch, 2) : opts.batch;
             gpu_opts.qsa_ctx = opts.qsa_ctx;
             gpu_opts.vram_cache_mb = opts.vram_cache_mb;
+            gpu_opts.threads = threads_;
             gpu_opts.bridge = 0;
             const int gpu_threads = threads_ > 0 ? threads_ : default_gpu_threads(available_threads);
             use_gpu_ = gpu_.init(model_.weights(), gpu_opts, error);
@@ -216,8 +132,7 @@ int32_t ServeSession::prefill(const ChatPrompt & prompt, bool cache, const std::
     const bool full_match = common == size && last_prompt_size_ == size;
     const Checkpoint * saved = nullptr;
     int32_t reused = 0;
-    // Plain generation can reuse its live state when the next prompt extends it.
-    if (!draft_ && state_.n_pos <= common && (state_.n_pos < size || full_match)) {
+    if (state_.n_pos <= common && (state_.n_pos < size || full_match)) {
         reused = state_.n_pos;
     }
     for (const auto & checkpoint : checkpoints_) {
@@ -227,8 +142,6 @@ int32_t ServeSession::prefill(const ChatPrompt & prompt, bool cache, const std::
             saved = &checkpoint;
         }
     }
-    // A sampled or branched turn can shorten the shared GPU draft prefix even if it
-    // never invokes the draft itself. Only a successful handoff can extend it.
     gpu_draft_prefix_ = std::min(gpu_draft_prefix_, reused);
     if (saved) {
 #ifdef QWEN4_ENABLE_SYCL
@@ -250,6 +163,13 @@ int32_t ServeSession::prefill(const ChatPrompt & prompt, bool cache, const std::
             draft_->restore({});
             std::fill_n(residuals_.begin(), HC_DIM, 0.0f);
         }
+#ifdef QWEN4_ENABLE_SYCL
+    } else if (use_gpu_ && draft_ && draft_->position() < reused) {
+        auto & attention = draft_->mutable_qsa_state();
+        gpu_.mtp_draft_download(attention, draft_->position(), reused, residuals_.data());
+        draft_->restore({reused, attention.tail_k_raw});
+        gpu_draft_prefix_ = reused;
+#endif
     }
 
     std::erase_if(checkpoints_, [&](const auto & checkpoint) {
@@ -377,23 +297,16 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
             std::lock_guard lock(speed_mutex_);
             phase_ = InferencePhase::decode;
         }
-        Sampler sampler(options);
-        const bool speculating = draft_ && options.max_tokens > 1 && sampler.plain_greedy();
+        const bool speculating = draft_ && options.max_tokens > 1;
         bool gpu_draft = false;
 #ifdef QWEN4_ENABLE_SYCL
         bool verified_on_gpu = false;
-#endif
-        Qwen4MtpDraft::Checkpoint draft_prompt;
-        if (speculating) {
-            draft_prompt = draft_->checkpoint();
-#ifdef QWEN4_ENABLE_SYCL
-            if (use_gpu_ && !std::getenv("QWEN4_NO_MTP_GPU")) {
-                gpu_draft = gpu_.mtp_draft_sync(draft_->qsa_state(), draft_->position(), gpu_draft_prefix_);
-                gpu_draft_prefix_ = gpu_draft ? draft_->position() : 0;
-                vram_mib_.store(gpu_.stats().vram_total_mb);
-            }
-#endif
+        if (speculating && use_gpu_ && !std::getenv("QWEN4_NO_MTP_GPU")) {
+            gpu_draft = gpu_.mtp_draft_sync(draft_->qsa_state(), draft_->position(), gpu_draft_prefix_);
+            gpu_draft_prefix_ = gpu_draft ? draft_->position() : 0;
+            vram_mib_.store(gpu_.stats().vram_total_mb);
         }
+#endif
 
         Clock::time_point decode_started;
         auto publish = [&](int32_t id) {
@@ -409,7 +322,6 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
                 std::lock_guard lock(speed_mutex_);
                 live_rates_.decode = tokens_per_second(result.completion_tokens - 1, decode_started);
             }
-            sampler.accept(id);
             if (tokenizer_.is_eog(id) || !emit(id)) {
                 result.finish = alive() ? FinishReason::stop : FinishReason::cancelled;
                 return false;
@@ -421,16 +333,54 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
             return true;
         };
 
-        int32_t next = sampler.sample(logits_);
+        auto reject_second = [&] {
+#ifdef QWEN4_ENABLE_SYCL
+            if (use_gpu_) gpu_.reject_second_token(state_);
+            else
+#endif
+                state_.reject_second_token();
+        };
+        int32_t next = greedy_token(logits_);
+#ifdef QWEN4_ENABLE_SYCL
+        if (gpu_draft && gpu_.adaptive_mtp()) {
+            std::array<int32_t, 4> inputs{next};
+            int32_t count = 1;
+            int32_t pairs = 0, wide = 0, full = 0;
+            bool active = publish(next);
+            while (active) {
+                const auto window = gpu_.mtp_verify_window(
+                    state_, inputs.data(), count, verified_on_gpu ? nullptr : residuals_.data(),
+                    options.max_tokens - result.completion_tokens);
+                verified_on_gpu = true;
+                pairs += window.width == 2;
+                wide += window.width == 4;
+                full += window.kept == 4;
+                if (options.cache_prompt) history_.insert(history_.end(), inputs.begin(), inputs.begin() + count);
+                for (int32_t row = 1; active && row < window.kept; ++row) active = publish(window.tokens[row]);
+                if (active) active = publish(window.next);
+                gpu_.mtp_commit_window(state_, window, !active);
+                count = window.kept;
+                std::copy_n(window.tokens.begin() + 1, count - 1, inputs.begin());
+                inputs[count - 1] = window.next;
+            }
+            if (std::getenv("QWEN4_MTP_REPORT")) {
+                std::fprintf(stderr, "MTP input=%d pairs=%d wide=%d full_wide=%d\n",
+                             result.prompt_tokens, pairs, wide, full);
+            }
+            if (result.finish == FinishReason::cancelled) history_.resize(last_prompt_size_);
+            finish_inference.completed = result.finish != FinishReason::cancelled;
+            return result;
+        }
+#endif
         int32_t pending = -1;
         while (publish(next)) {
             ForwardCapture capture;
             TopK5 first, second;
-            if (sampler.plain_greedy()) capture.topk = &first;
+            capture.topk = &first;
             if (!speculating) {
                 forward(&next, 1, logits_.data(), capture);
                 if (options.cache_prompt && !draft_) history_.push_back(next);
-                next = capture.topk_filled ? first.id[0] : sampler.sample(logits_);
+                next = capture.topk_filled ? first.id[0] : greedy_token(logits_);
                 continue;
             }
 
@@ -453,26 +403,26 @@ GenerateResult ServeSession::generate(const ChatPrompt & prompt, const GenerateO
             if (!gpu_draft) capture.residuals = residuals_.data() + HC_DIM;
             capture.topk2 = &second;
             forward(pair, 2, logits_.data(), capture);
-            const int32_t verified = capture.topk_filled ? first.id[0] : sampler.sample(first_logits_);
+            if (options.cache_prompt) {
+                history_.insert(history_.end(), draft_input, draft_input + draft_count);
+            }
+            const int32_t verified = capture.topk_filled ? first.id[0] : greedy_token(first_logits_);
             if (proposal == verified && !std::getenv("QWEN4_MTP_FORCE_REJECT")) {
-                if (!publish(proposal)) break;
-                next = capture.topk_filled ? second.id[0] : sampler.sample(logits_);
                 pending = proposal;
                 if (!gpu_draft) {
                     std::memmove(residuals_.data(), residuals_.data() + HC_DIM, 2 * HC_DIM * sizeof(float));
                 }
+                if (!publish(proposal)) break;
+                next = capture.topk_filled ? second.id[0] : greedy_token(logits_);
             } else {
-#ifdef QWEN4_ENABLE_SYCL
-                if (use_gpu_) gpu_.reject_second_token(state_);
-                else
-#endif
-                    state_.reject_second_token();
+                reject_second();
                 next = verified;
                 pending = -1;
                 if (!gpu_draft) std::copy_n(residuals_.data() + HC_DIM, HC_DIM, residuals_.data());
             }
         }
-        if (speculating) draft_->restore(draft_prompt);
+        if (options.cache_prompt && pending >= 0) reject_second();
+        if (result.finish == FinishReason::cancelled) history_.resize(last_prompt_size_);
         finish_inference.completed = result.finish != FinishReason::cancelled;
         return result;
     } catch (...) {

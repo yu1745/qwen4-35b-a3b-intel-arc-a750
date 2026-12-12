@@ -12,6 +12,7 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -47,7 +48,8 @@ json error_body(const HttpError & error) {
     }}};
 }
 
-std::string serialize(const json & value) {
+template <typename Json>
+std::string serialize(const Json & value) {
     return value.dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
@@ -75,6 +77,14 @@ bool bool_field(const json & object, const char * name, bool fallback) {
         return value->get<bool>();
     }
     return fallback;
+}
+
+void validate_number_field(const json & object, const char * name, double min, double max) {
+    const auto * value = field(object, name);
+    if (!value) return;
+    if (!value->is_number()) invalid(std::string(name) + " must be a number", name);
+    const double n = value->get<double>();
+    if (!std::isfinite(n) || n < min || n > max) invalid(std::string(name) + " is out of range", name);
 }
 
 uint64_t unsigned_int(const json & value, const char * name) {
@@ -162,7 +172,9 @@ ChatToolCall history_call(const json & call) {
     ChatToolCall result{string_field(function, "name"), json::object()};
     if (!valid_tool_name(result.name)) invalid("invalid function name in tool_calls", "messages");
     if (const auto * args = field(function, "arguments")) {
-        result.arguments = args->is_string() ? json::parse(args->get_ref<const std::string &>(), nullptr, false) : *args;
+        result.arguments = args->is_string()
+            ? nlohmann::ordered_json::parse(args->get_ref<const std::string &>(), nullptr, false)
+            : nlohmann::ordered_json(*args);
     }
     if (!result.arguments.is_object()) invalid("tool call arguments must be a JSON object", "messages");
     return result;
@@ -378,8 +390,12 @@ ChatRequest parse_request(const std::string & body, const std::string & model_id
         if (!options->is_object()) invalid("stream_options must be an object", "stream_options");
         req.include_usage = bool_field(*options, "include_usage", false);
     }
-    req.generate.temperature = 0.0;
+    validate_number_field(data, "temperature", 0.0, 2.0);
+    validate_number_field(data, "top_p", 0.0, 1.0);
+    validate_number_field(data, "frequency_penalty", -2.0, 2.0);
+    validate_number_field(data, "presence_penalty", -2.0, 2.0);
     req.generate.cache_prompt = bool_field(data, "cache_prompt", true);
+    if (const auto * seed = field(data, "seed")) unsigned_int(*seed, "seed");
 
     if (const auto * stop = field(data, "stop")) {
         if (stop->is_string()) {

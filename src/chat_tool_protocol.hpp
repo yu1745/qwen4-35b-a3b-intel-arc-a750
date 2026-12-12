@@ -10,7 +10,7 @@ namespace qwen4 {
 
 struct ChatToolCall {
     std::string name;
-    nlohmann::json arguments;
+    nlohmann::ordered_json arguments;
 };
 
 struct ChatTools {

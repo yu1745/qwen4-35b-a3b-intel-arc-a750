@@ -7,6 +7,7 @@
 #include "gemv_fast2.hpp"
 #include "gemv_next.hpp"
 #include "gemv_t2.hpp"
+#include "output_t2_xmx.hpp"
 #include "moe_hit_fast.hpp"
 #include "hcnext.hpp"
 #include "plefast.hpp"
@@ -15,6 +16,9 @@
 #include "quant.hpp"
 #include "gpu_mtp_draft.hpp"
 #include "runtime_env.hpp"
+#ifdef QWEN4_ZE_COPY
+#include "expert_copy.hpp"
+#endif
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/oneapi/experimental/graph.hpp>
@@ -23,6 +27,7 @@
 #include <array>
 #include <atomic>
 #include <cassert>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -122,21 +127,23 @@ struct DenseLayerPtrs {
     const uint8_t * hc_ffn_up = nullptr;
 
     // DeltaNet
-    const uint8_t * attn_qkv_gate = nullptr;
+    uint8_t * attn_qkv_gate = nullptr;
+    bool qkv_gate_packed = false;
     const uint8_t * ssm_beta_alpha = nullptr;
     const float *   ssm_conv1d = nullptr;
     const float *   ssm_dt_bias = nullptr;
     const float *   ssm_a = nullptr;
     const float *   ssm_norm = nullptr;
-    const uint8_t * ssm_out = nullptr;
+    uint8_t * ssm_out = nullptr;
+    bool output_packed = false;
 
     // QSA
-    const uint8_t * attn_q = nullptr;
+    uint8_t *       attn_q = nullptr;
     const uint8_t * attn_k = nullptr;
     const uint8_t * attn_v = nullptr;
     const float *   attn_q_norm = nullptr;
     const float *   attn_k_norm = nullptr;
-    const uint8_t * attn_output = nullptr;
+    uint8_t * attn_output = nullptr;
     const uint8_t * indexer_q_proj = nullptr;
     const uint8_t * indexer_k_proj = nullptr;
     const float *   indexer_q_norm = nullptr;
@@ -471,6 +478,8 @@ struct Qwen4GpuEngine::Impl {
     // Long-context sparse MTP verification graph (2K..256K) and its rollback mirror.
     std::unique_ptr<ExecGraph> g2_exec_sparse;
     std::unique_ptr<ExecGraph> g2_exec_sparse_alt;
+    std::array<std::unique_ptr<ExecGraph>, 2> g4_sparse;
+    int32_t draft_margin = -1;
     float * g2_ple_main_sparse = nullptr;
     bool g2_sparse_recorded = false;
     std::vector<uint32_t *> h_v_ready, h_v_flag;             // per layer
@@ -499,7 +508,15 @@ struct Qwen4GpuEngine::Impl {
     gpu::BlockQ8_1 * h_v_qkqv_q8 = nullptr;
     gpu::TopKEntry * d_v_topk = nullptr;
     gpu::TopKEntry * h_v_topk = nullptr;
-    struct PromoJob { int32_t slot; int32_t buf; int32_t layer; int32_t exp; uint8_t * dst; uint64_t batch; };
+    struct PromoJob {
+        int32_t slot;
+        int32_t buf;
+        int32_t layer;
+        int32_t exp;
+        uint8_t * dst;
+        uint64_t batch;
+        int32_t previous_layer;
+    };
     struct PromoFlight { int32_t slot; int32_t buf; uint64_t batch; double t_submit; sycl::event ev; };
     static constexpr uint32_t G_SPIN_BOUND = 700000;      // ~1 s per wait kernel
     static constexpr size_t QSA_PKG_BYTES =
@@ -1149,6 +1166,7 @@ struct Qwen4GpuEngine::Impl {
                 const int32_t * miss_ids = reinterpret_cast<const int32_t *>(h_g_pkg[il] + 72);
                 for (int32_t m = 0; m < n_misses; ++m) graph_promotion(il, miss_ids[m]);
             }
+            promo_submit(il);
             pending_promo_il = -1;
             pending_promo_e  = -1;
         }
@@ -1250,7 +1268,7 @@ struct Qwen4GpuEngine::Impl {
 
         // The graph is done, so no router can still reference the slot being rewritten; the
         // table upload of the next step already carries the evictions made above.
-        promo_submit(g_promo_jobs);
+        promo_submit();
         ghost_submit();
         st.graph_post_ms += us(t3, clk::now()) * 1e-3;
     }
@@ -1258,6 +1276,7 @@ struct Qwen4GpuEngine::Impl {
     // ---------------- two-token verification step (MTP) as one command graph ----------------
 
     bool setup_verify_buffers(std::string & err) {
+        const int rows = decode_scratch_rows;
         auto alloc16 = [&](std::vector<uint32_t *> & v, int32_t n) {
             v.assign(n, nullptr);
             for (auto & p : v) {
@@ -1276,8 +1295,8 @@ struct Qwen4GpuEngine::Impl {
         h_v_pkg.assign(N_LAYERS, nullptr);
         h_v_rows.assign(N_LAYERS, nullptr);
         for (int32_t il = 0; il < N_LAYERS; ++il) {
-            h_v_pkg[il]  = host_new<uint8_t>(2 * (gpu::CTRL_PKG_HDR_BYTES + D_MODEL * sizeof(float)));
-            h_v_rows[il] = host_new<float>(2 * D_MODEL);
+            h_v_pkg[il]  = host_new<uint8_t>(rows * (gpu::CTRL_PKG_HDR_BYTES + D_MODEL * sizeof(float)));
+            h_v_rows[il] = host_new<float>(rows * D_MODEL);
         }
         h_v_qpkg.assign(N_QSA_LAYERS, nullptr);
         for (int32_t qi = 0; qi < N_QSA_LAYERS; ++qi) {
@@ -1285,24 +1304,24 @@ struct Qwen4GpuEngine::Impl {
         }
         d_v_qsa_pkg  = sycl::malloc_device<uint8_t>(2 * QSA_PKG_BYTES, q_compute);
         d_v_qsa_kv_step = sycl::malloc_device<uint16_t>(
-            static_cast<size_t>(N_QSA_LAYERS) * 2 * 2 * N_KV_HEADS * HEAD_DIM, q_compute);
+            static_cast<size_t>(N_QSA_LAYERS) * rows * 2 * N_KV_HEADS * HEAD_DIM, q_compute);
         h_v_qsa_kv_step = host_new<uint16_t>(
-            static_cast<size_t>(N_QSA_LAYERS) * 2 * 2 * N_KV_HEADS * HEAD_DIM);
+            static_cast<size_t>(N_QSA_LAYERS) * rows * 2 * N_KV_HEADS * HEAD_DIM);
         h_v_kqv_gpu  = host_new<float>(2 * N_Q_HEADS * HEAD_DIM);
         h_v_pos_dbg  = host_new<int32_t>(2);
-        d_v_pos      = sycl::malloc_device<int32_t>(2, q_compute);
-        h_v_pos_p    = host_new<int32_t>(2);
-        d_v_ring     = sycl::malloc_device<int32_t>(2, q_compute);
-        h_v_ring_p   = host_new<int32_t>(2);
+        d_v_pos      = sycl::malloc_device<int32_t>(rows, q_compute);
+        h_v_pos_p    = host_new<int32_t>(rows);
+        d_v_ring     = sycl::malloc_device<int32_t>(rows, q_compute);
+        h_v_ring_p   = host_new<int32_t>(rows);
         d_v_replay   = sycl::malloc_device<int32_t>(G_REPLAY_WORDS, q_compute);
         h_v_replay_p = host_new<int32_t>(G_REPLAY_WORDS);
         q_compute.memset(d_v_replay, 0, static_cast<size_t>(G_REPLAY_WORDS) * sizeof(int32_t));
-        h_v_emb_pin  = host_new<float>(2 * D_MODEL);
-        h_v_ple_pin  = host_new<float>(2 * PLE_EMB_DIM);
+        h_v_emb_pin  = host_new<float>(rows * D_MODEL);
+        h_v_ple_pin  = host_new<float>(rows * PLE_EMB_DIM);
         h_v_qkqv     = host_new<float>(2 * N_Q_HEADS * HEAD_DIM);
         h_v_qkqv_q8  = host_new<gpu::BlockQ8_1>(2 * (N_Q_HEADS * HEAD_DIM / 32));
-        d_v_topk     = sycl::malloc_device<gpu::TopKEntry>(2 * G_TOPK_CHUNKS * 5, q_compute);
-        h_v_topk     = host_new<gpu::TopKEntry>(2 * G_TOPK_CHUNKS * 5);
+        d_v_topk     = sycl::malloc_device<gpu::TopKEntry>(rows * G_TOPK_CHUNKS * 5, q_compute);
+        h_v_topk     = host_new<gpu::TopKEntry>(rows * G_TOPK_CHUNKS * 5);
         bool ok = d_v_qsa_pkg && d_v_qsa_kv_step && h_v_qsa_kv_step && h_v_kqv_gpu && h_v_pos_dbg
                   && d_v_pos && h_v_pos_p && d_v_ring && h_v_ring_p && d_v_replay && h_v_replay_p;
         ok = ok && h_v_emb_pin && h_v_ple_pin && h_v_qkqv && h_v_qkqv_q8 && d_v_topk && h_v_topk;
@@ -1320,6 +1339,7 @@ struct Qwen4GpuEngine::Impl {
     }
 
     void free_verify_buffers() {
+        for (auto & graph : g4_sparse) graph.reset();
         g2_exec.reset();
         g2_exec_alt.reset();
         g2_exec_sparse.reset();
@@ -1347,18 +1367,85 @@ struct Qwen4GpuEngine::Impl {
         free_host(h_v_ple_pin); free_host(h_v_qkqv); free_host(h_v_qkqv_q8); free_host(h_v_topk);
     }
 
-    // Records the two-token verification of the MTP head (tokens[0] is final, tokens[1] is the
-    // draft). Same layer sequence as the single-token graph, with two rows: the hyper-connection
-    // mixes, the PLE kernels, the router and the MoE hit kernels run once per row, the dense
-    // projections run once for both rows. Token 1 is computed from the state after token 0, and
-    // what a rejection of token 1 restores is written on the way (see reject_second_token).
-    // Must be called on an idle queue.
+    void verify_sparse_attention(int32_t layer, int32_t offset) {
+        constexpr size_t query_bytes = static_cast<size_t>(N_Q_HEADS) * HEAD_DIM * sizeof(float);
+        auto * positions = d_v_pos + offset;
+        gpu::launch_qsa_indexer_score_t2(q_compute, d_idx_q, d_qsa_pooled_k[layer], d_qsa_sel_scores,
+                                         max_blocks, max_blocks, positions);
+        gpu::launch_qsa_select_blocks_radix<2>(q_compute, d_qsa_sel_scores, max_blocks,
+                                              d_qsa_sel_blocks, d_qsa_sel_pos, d_qsa_sel_n, 0, positions);
+        gpu::QsaKvSource source{};
+        source.k_stage = d_qsa_k_stage[layer];
+        source.v_stage = d_qsa_v_stage[layer];
+        source.stage_rows = qsa_stage_rows;
+        source.k_pages = d_qsa_k_pages[layer];
+        source.v_pages = d_qsa_v_pages[layer];
+        source.cur_n = 2;
+        source.cur_pos_dev = positions;
+        source.cur_k0 = reinterpret_cast<const uint16_t *>(d_v_qsa_pkg + 2 * query_bytes);
+        source.cur_v0 = source.cur_k0 + QSA_KV_ROW;
+        source.cur_k1 = reinterpret_cast<const uint16_t *>(d_v_qsa_pkg + QSA_PKG_BYTES + 2 * query_bytes);
+        source.cur_v1 = source.cur_k1 + QSA_KV_ROW;
+        source = with_hcache(source, layer);
+        gpu::launch_qsa_host_cache_fill<2>(q_compute, d_qsa_sel_blocks, positions, source,
+                                           d_qsa_hc_k[layer], d_qsa_hc_v[layer], d_qsa_hc_tags[layer]);
+        gpu::launch_qsa_sparse_attn<2>(
+            q_compute, reinterpret_cast<const float *>(d_v_qsa_pkg),
+            reinterpret_cast<const float *>(d_v_qsa_pkg + QSA_PKG_BYTES),
+            source, d_qsa_sel_pos, d_qsa_sel_n, d_qsa_part_o, d_qsa_part_ml);
+        gpu::launch_qsa_sparse_merge<2>(
+            q_compute, d_qsa_part_o, d_qsa_part_ml,
+            reinterpret_cast<const float *>(d_v_qsa_pkg + query_bytes),
+            reinterpret_cast<const float *>(d_v_qsa_pkg + QSA_PKG_BYTES + query_bytes),
+            d_qsa_kqv_out + offset * SSM_VAL_DIM, d_qsa_kqv_q8 + offset * (SSM_VAL_DIM / 32));
+    }
+
+    void verify_four_attention(const DenseLayerPtrs & layer, int32_t index) {
+        if (is_recr_layer(index)) {
+            const int32_t recurrent = recr_layer_index(index);
+            gpu::fast::launch_gdn_qkvz_ba_q8_t2_fast<true, 4>(
+                q_compute, layer.attn_qkv_gate, layer.ssm_beta_alpha, d_hc_mixed_q8, d_gdn_qkvz, d_gdn_ba);
+            float * middle = d_later_ssm + recurrent * recurrent_size;
+            float * last = d_recr_ssm_state[recurrent];
+            for (int32_t offset : {0, 2}) {
+                gpu::launch_deltanet_conv_recurrent_t2(
+                    q_compute, d_gdn_qkvz + offset * SSM_QKV_GATE_ROWS, d_gdn_ba + offset * 2 * SSM_DT_RANK,
+                    layer.ssm_conv1d, layer.ssm_dt_bias, layer.ssm_a, layer.ssm_norm, d_recr_conv_hist[recurrent], 0,
+                    offset ? middle : last, offset ? middle + recurrent_total : d_first_ssm[recurrent],
+                    d_gdn_attn_out + offset * SSM_VAL_DIM, d_gdn_attn_q8 + offset * (SSM_VAL_DIM / 32),
+                    d_v_ring + offset, offset ? last : middle);
+            }
+            gpu::fast::PackedOutputQ8::project<4>(q_compute, layer.ssm_out, d_gdn_attn_q8, d_block_out);
+        } else {
+            const int32_t attention = qsa_layer_index(index);
+            constexpr int32_t rows = 2 * (N_Q_HEADS + N_KV_HEADS) * HEAD_DIM;
+            gpu::fast::PackedQkvQ8::project<4>(q_compute, layer.attn_q, d_hc_mixed_q8, d_qsa_qkv_raw);
+            for (int32_t offset : {0, 2}) {
+                bf16_t2(layer.indexer_k_proj, D_MODEL, IDX_DIM, d_hc_mixed + offset * D_MODEL, d_idx_k_raw,
+                        layer.indexer_q_proj, IDX_HEADS * IDX_DIM, d_idx_q);
+                gpu::launch_qsa_prep_pack_t2(
+                    q_compute, d_qsa_qkv_raw + offset * rows, layer.attn_q_norm, layer.attn_k_norm,
+                    d_v_qsa_pkg, d_idx_q, d_idx_k_raw, layer.indexer_q_norm, layer.indexer_k_norm,
+                    d_qsa_tail_k_raw[attention], d_qsa_pooled_k[attention], d_v_pos + offset,
+                    d_v_qsa_kv_step + (attention * 4 + offset) * 2 * QSA_KV_ROW,
+                    d_qsa_k_stage[attention], d_qsa_v_stage[attention], qsa_stage_rows);
+                if (!offset) {
+                    q_compute.memcpy(d_middle_tail + attention * index_tail_size, d_qsa_tail_k_raw[attention],
+                                     index_tail_size * sizeof(float));
+                }
+                verify_sparse_attention(attention, offset);
+            }
+            gpu::fast::PackedOutputQ8::project<4>(q_compute, layer.attn_output, d_qsa_kqv_q8, d_block_out);
+        }
+    }
+
+    template<int NT = 2>
     bool record_verify_graph(std::string & err, std::unique_ptr<ExecGraph> & out, bool sparse = false) {
+        static_assert(NT == 2 || NT == 4);
         namespace syclx = sycl::ext::oneapi::experimental;
         try {
             syclx::command_graph<syclx::graph_state::modifiable> g(q_compute.get_context(), q_compute.get_device());
             g.begin_recording(q_compute);
-            constexpr int32_t NT = 2;
             constexpr size_t Q1_BYTES  = static_cast<size_t>(N_Q_HEADS) * HEAD_DIM * sizeof(float);
             constexpr size_t KV1_BYTES = static_cast<size_t>(N_KV_HEADS) * HEAD_DIM * sizeof(uint16_t);
             constexpr size_t PKG_BYTES = 2 * Q1_BYTES + 2 * KV1_BYTES;
@@ -1371,23 +1458,29 @@ struct Qwen4GpuEngine::Impl {
             constexpr size_t KQV_BLOCKS  = static_cast<size_t>(N_Q_HEADS) * HEAD_DIM / 32;
             static_assert(PKG_BYTES == QSA_PKG_BYTES && D_FF_SHEXP == D_FF_EXP);
 
-            q_compute.memcpy(d_emb, h_v_emb_pin, static_cast<size_t>(2) * D_MODEL * sizeof(float));
-            q_compute.memcpy(d_ple_emb, h_v_ple_pin, static_cast<size_t>(2) * PLE_EMB_DIM * sizeof(float));
-            q_compute.memcpy(d_v_pos, h_v_pos_p, 2 * sizeof(int32_t));
-            q_compute.memcpy(d_v_ring, h_v_ring_p, 2 * sizeof(int32_t));
+            q_compute.memcpy(d_emb, h_v_emb_pin, NT * D_MODEL * sizeof(float));
+            q_compute.memcpy(d_ple_emb, h_v_ple_pin, NT * PLE_EMB_DIM * sizeof(float));
+            q_compute.memcpy(d_v_pos, h_v_pos_p, NT * sizeof(int32_t));
+            q_compute.memcpy(d_v_ring, h_v_ring_p, NT * sizeof(int32_t));
             gpu::launch_expand_emb_to_hc(q_compute, d_emb, d_res_hc, NT);
             for (int32_t il = 0; il < N_LAYERS; ++il) {
                 const auto & dl = d_layers[il];
                 if (il == PLE_LAYER) {
-                    bf16_t2(dl.ple_key,   PLE_EMB_DIM, HC_DIM,  d_ple_emb, d_ple_key);
-                    bf16_t2(dl.ple_value, PLE_EMB_DIM, D_MODEL, d_ple_emb, d_ple_val);
-                    ple_rmsnorm(d_ple_key, dl.ple_norm_key,   d_ple_key, NT * HC_MULT, HC_MULT, D_MODEL);
-                    ple_rmsnorm(d_res_hc,  dl.ple_norm_query, d_hc_xn,   NT * HC_MULT, HC_MULT, D_MODEL);
-                    ple_gate(d_ple_key, d_hc_xn, d_ple_val, d_ple_gated, NT);
-                    ple_rmsnorm(d_ple_gated, dl.ple_norm_conv, d_ple_normed, NT * HC_MULT, HC_MULT, D_MODEL);
-                    // Both tokens in one launch; first_hist receives the history after token 0.
+                    for (int32_t offset = 0; offset < NT; offset += 2) {
+                        bf16_t2(dl.ple_key, PLE_EMB_DIM, HC_DIM, d_ple_emb + offset * PLE_EMB_DIM,
+                                d_ple_key + offset * HC_DIM, dl.ple_value, D_MODEL, d_ple_val + offset * D_MODEL);
+                    }
+                    for (int32_t t = 0; t < NT; ++t) {
+                        const size_t h_off = static_cast<size_t>(t) * HC_DIM;
+                        ple_rmsnorm(d_ple_key + h_off, dl.ple_norm_key,   d_ple_key + h_off, HC_MULT, HC_MULT, D_MODEL);
+                        ple_rmsnorm(d_res_hc + h_off,  dl.ple_norm_query, d_hc_xn + h_off,   HC_MULT, HC_MULT, D_MODEL);
+                        ple_gate(d_ple_key + h_off, d_hc_xn + h_off,
+                                 d_ple_val + static_cast<size_t>(t) * D_MODEL, d_ple_gated + h_off, 1);
+                        ple_rmsnorm(d_ple_gated + h_off, dl.ple_norm_conv, d_ple_normed + h_off, HC_MULT, HC_MULT, D_MODEL);
+                    }
                     gpu::launch_ple_conv1d_silu_update_add(q_compute, d_ple_normed, dl.ple_conv1d, d_ple_conv_hist,
-                                                           d_ple_gated, d_ple_conv_out, d_res_hc, NT, d_first_ple_hist);
+                                                           d_ple_gated, d_ple_conv_out, d_res_hc, NT, d_first_ple_hist,
+                                                           NT == 4 ? d_later_ple_hist : nullptr);
                 }
                 const bool fuse_wait_prev = !fast_disabled("hcwait") && !fast_disabled("hc") && !fast_disabled("hccomb2") && (il > PLE_LAYER);
                 hc_mix_fused_t1(d_res_hc, (il == 0 || il == PLE_LAYER) ? nullptr : d_block_out,
@@ -1398,13 +1491,18 @@ struct Qwen4GpuEngine::Impl {
                                 G_SPIN_BOUND,
                                 fuse_wait_prev ? h_v_spins[2 * (il - 1)] : nullptr,
                                 fuse_wait_prev ? h_v_tmo[2 * (il - 1)] : nullptr);
-                if (is_recr_layer(il)) {
+                if constexpr (NT == 4) {
+                    verify_four_attention(dl, il);
+                } else if (is_recr_layer(il)) {
                     const int32_t ri = recr_layer_index(il);
                     if (fast_disabled("t2")) {
                         gpu::launch_matmul_q8_1_batch<GGMLType::Q5_K>(
                             q_compute, dl.attn_qkv_gate, D_MODEL, SSM_QKV_GATE_ROWS, d_hc_mixed_q8, d_gdn_qkvz, SSM_QKV_GATE_ROWS, NT, true);
                         gpu::launch_matmul_q8_1_batch<GGMLType::Q8_0>(
                             q_compute, dl.ssm_beta_alpha, D_MODEL, 2 * SSM_DT_RANK, d_hc_mixed_q8, d_gdn_ba, 2 * SSM_DT_RANK, NT, true);
+                    } else if (use_packed_gdn(sparse)) {
+                        gpu::fast::launch_gdn_qkvz_ba_q8_t2_fast<true>(
+                            q_compute, dl.attn_qkv_gate, dl.ssm_beta_alpha, d_hc_mixed_q8, d_gdn_qkvz, d_gdn_ba);
                     } else {
                         gpu::fast::launch_gdn_qkvz_ba_q8_t2_fast(
                             q_compute, dl.attn_qkv_gate, dl.ssm_beta_alpha, d_hc_mixed_q8, d_gdn_qkvz, d_gdn_ba);
@@ -1431,21 +1529,27 @@ struct Qwen4GpuEngine::Impl {
                                 d_gdn_attn_q8 + static_cast<size_t>(t) * (SSM_VAL_DIM / 32), d_v_ring + t);
                         }
                     }
-                    mm_t2<GGMLType::Q8_0>(dl.ssm_out, SSM_VAL_DIM, D_MODEL, d_gdn_attn_q8, d_block_out);
+                    project_output_t2(dl.ssm_out, d_gdn_attn_q8, sparse);
                 } else {
                     const int32_t qi = qsa_layer_index(il);
-                    mm_t2<GGMLType::Q8_0>(dl.attn_q, D_MODEL, TOTAL_QKV_ROW, d_hc_mixed_q8, d_qsa_qkv_raw);
-                    const bool need_idx_q = sparse || fast_disabled("skipidxq");
-                    if (need_idx_q) {
-                        bf16_t2(dl.indexer_q_proj, D_MODEL, IDX_HEADS * IDX_DIM, d_hc_mixed, d_idx_q);
+                    if (use_packed_output(sparse)) {
+                        gpu::fast::PackedQkvQ8::project(q_compute, dl.attn_q, d_hc_mixed_q8, d_qsa_qkv_raw);
+                    } else {
+                        mm_t2<GGMLType::Q8_0>(dl.attn_q, D_MODEL, TOTAL_QKV_ROW, d_hc_mixed_q8, d_qsa_qkv_raw);
                     }
-                    bf16_t2(dl.indexer_k_proj, D_MODEL, IDX_DIM, d_hc_mixed, d_idx_k_raw);
-                    if (!fast_disabled("qsaprep2")) {
+                    const bool need_idx_q = sparse || fast_disabled("skipidxq");
+                    bf16_t2(dl.indexer_k_proj, D_MODEL, IDX_DIM, d_hc_mixed, d_idx_k_raw,
+                            dl.indexer_q_proj, need_idx_q ? IDX_HEADS * IDX_DIM : 0, d_idx_q);
+                    uint16_t * d_k_step = qsa_gpu_off() ? nullptr :
+                        d_v_qsa_kv_step + static_cast<size_t>(qi) * 2 * 2 * N_KV_HEADS * HEAD_DIM;
+                    const bool paired_prep = !fast_disabled("qsaprep2");
+                    if (paired_prep) {
                         gpu::launch_qsa_prep_pack_t2(
                             q_compute, d_qsa_qkv_raw, dl.attn_q_norm, dl.attn_k_norm,
                             d_v_qsa_pkg, need_idx_q ? d_idx_q : nullptr, d_idx_k_raw,
                             dl.indexer_q_norm, dl.indexer_k_norm,
-                            d_qsa_tail_k_raw[qi], d_qsa_pooled_k[qi], d_v_pos);
+                            d_qsa_tail_k_raw[qi], d_qsa_pooled_k[qi], d_v_pos,
+                            d_k_step, d_qsa_k_stage[qi], d_qsa_v_stage[qi], qsa_stage_rows);
                     } else {
                         for (int32_t t = 0; t < NT; ++t) {
                             uint8_t * pkg = d_v_qsa_pkg + static_cast<size_t>(t) * PKG_BYTES;
@@ -1477,43 +1581,18 @@ struct Qwen4GpuEngine::Impl {
                         // The K/V of both tokens goes to rows d_v_pos[0] / d_v_pos[1] of the
                         // stage the attention reads, and to this layer's slot of the step
                         // buffer that goes back to the host.
-                        uint16_t * d_k_step = d_v_qsa_kv_step
-                            + static_cast<size_t>(qi) * 2 * 2 * N_KV_HEADS * HEAD_DIM;
                         const uint16_t * cur_k0 = reinterpret_cast<const uint16_t *>(d_v_qsa_pkg + 2 * Q1_BYTES);
                         const uint16_t * cur_v0 = reinterpret_cast<const uint16_t *>(d_v_qsa_pkg + 2 * Q1_BYTES + KV1_BYTES);
                         const uint16_t * cur_k1 = reinterpret_cast<const uint16_t *>(d_v_qsa_pkg + PKG_BYTES + 2 * Q1_BYTES);
                         const uint16_t * cur_v1 = reinterpret_cast<const uint16_t *>(d_v_qsa_pkg + PKG_BYTES + 2 * Q1_BYTES + KV1_BYTES);
-                        gpu::launch_qsa_kv_fanout_t2(
-                            q_compute, cur_k0, cur_v0, cur_k1, cur_v1,
-                            d_qsa_k_stage[qi], d_qsa_v_stage[qi],
-                            d_k_step, d_k_step + N_KV_HEADS * HEAD_DIM, d_v_pos, qsa_stage_rows);
+                        if (!paired_prep) {
+                            gpu::launch_qsa_kv_fanout_t2(
+                                q_compute, cur_k0, cur_v0, cur_k1, cur_v1,
+                                d_qsa_k_stage[qi], d_qsa_v_stage[qi],
+                                d_k_step, d_k_step + N_KV_HEADS * HEAD_DIM, d_v_pos, qsa_stage_rows);
+                        }
                         if (sparse) {
-                            gpu::launch_qsa_indexer_score_t2(
-                                q_compute, d_idx_q, d_qsa_pooled_k[qi], d_qsa_sel_scores,
-                                max_blocks, max_blocks, d_v_pos);
-                            gpu::launch_qsa_select_blocks_radix<2>(
-                                q_compute, d_qsa_sel_scores, max_blocks,
-                                d_qsa_sel_blocks, d_qsa_sel_pos, d_qsa_sel_n, 0, d_v_pos);
-                            gpu::QsaKvSource kv{};
-                            kv.k_stage = d_qsa_k_stage[qi]; kv.v_stage = d_qsa_v_stage[qi];
-                            kv.stage_rows = qsa_stage_rows;
-                            kv.k_pages = d_qsa_k_pages[qi]; kv.v_pages = d_qsa_v_pages[qi];
-                            kv.cur_n = 2; kv.cur_pos_dev = d_v_pos;
-                            kv.cur_k0 = cur_k0; kv.cur_v0 = cur_v0;
-                            kv.cur_k1 = cur_k1; kv.cur_v1 = cur_v1;
-                            kv = with_hcache(kv, qi);
-                            gpu::launch_qsa_host_cache_fill<2>(q_compute, d_qsa_sel_blocks, d_v_pos, kv,
-                                                               d_qsa_hc_k[qi], d_qsa_hc_v[qi], d_qsa_hc_tags[qi]);
-                            gpu::launch_qsa_sparse_attn<2>(
-                                q_compute,
-                                reinterpret_cast<const float *>(d_v_qsa_pkg),
-                                reinterpret_cast<const float *>(d_v_qsa_pkg + PKG_BYTES),
-                                kv, d_qsa_sel_pos, d_qsa_sel_n, d_qsa_part_o, d_qsa_part_ml);
-                            gpu::launch_qsa_sparse_merge<2>(
-                                q_compute, d_qsa_part_o, d_qsa_part_ml,
-                                reinterpret_cast<const float *>(d_v_qsa_pkg + Q1_BYTES),
-                                reinterpret_cast<const float *>(d_v_qsa_pkg + PKG_BYTES + Q1_BYTES),
-                                d_qsa_kqv_out, d_qsa_kqv_q8);
+                            verify_sparse_attention(qi, 0);
                         } else {
                             gpu::launch_qsa_verify_attn_split_t2(
                                 q_compute,
@@ -1528,7 +1607,7 @@ struct Qwen4GpuEngine::Impl {
                                 d_qsa_kqv_out, d_qsa_kqv_q8);
                         }
                     }
-                    mm_t2<GGMLType::Q8_0>(dl.attn_output, N_Q_HEADS * HEAD_DIM, D_MODEL, d_qsa_kqv_q8, d_block_out);
+                    project_output_t2(dl.attn_output, d_qsa_kqv_q8, sparse);
                 }
                 hc_mix_fused_t1(d_res_hc, d_block_out, nullptr, d_hc_inject,
                                 dl.hc_ffn_norm, dl.hc_ffn_down_inject, dl.hc_ffn_up,
@@ -1577,10 +1656,15 @@ struct Qwen4GpuEngine::Impl {
                 }
                 const bool fuse_wait_this = !fast_disabled("hcwait") && !fast_disabled("hc") && !fast_disabled("hccomb2") && (il >= PLE_LAYER);
                 if (!fuse_wait_this) {
-                    gpu::launch_host_wait_add2_f32(q_compute, d_block_out, d_block_out + D_MODEL,
-                                                   h_v_rows[il], h_v_rows[il] + D_MODEL, h_v_flag[il],
-                                                   G_SPIN_BOUND, h_v_spins[2 * il], h_v_spins[2 * il + 1],
-                                                   h_v_tmo[2 * il], h_v_tmo[2 * il + 1], D_MODEL);
+                    if constexpr (NT == 4) {
+                        gpu::launch_host_wait_add_f32(q_compute, d_block_out, h_v_rows[il], h_v_flag[il],
+                                                      G_SPIN_BOUND, h_v_spins[2 * il], h_v_tmo[2 * il], NT * D_MODEL);
+                    } else {
+                        gpu::launch_host_wait_add2_f32(q_compute, d_block_out, d_block_out + D_MODEL,
+                                                       h_v_rows[il], h_v_rows[il] + D_MODEL, h_v_flag[il],
+                                                       G_SPIN_BOUND, h_v_spins[2 * il], h_v_spins[2 * il + 1],
+                                                       h_v_tmo[2 * il], h_v_tmo[2 * il + 1], D_MODEL);
+                    }
                 }
                 if (il == 0) {
                     // Layer 1 (PLE) reads the updated residual stream before the next mix.
@@ -1598,8 +1682,16 @@ struct Qwen4GpuEngine::Impl {
                                 fuse_wait_last ? h_v_spins[2 * (N_LAYERS - 1)] : nullptr,
                                 fuse_wait_last ? h_v_tmo[2 * (N_LAYERS - 1)] : nullptr);
             }
-            mm_t2<GGMLType::Q6_K>(d_output, D_MODEL, VOCAB_SIZE, d_hc_mixed_q8, d_logits);
-            gpu::launch_topk5_f32_t2(q_compute, d_logits, VOCAB_SIZE, d_v_topk, G_TOPK_CHUNKS);
+            if constexpr (NT == 4) {
+                gpu::fast::launch_matmul_q8_1_t4_fast<GGMLType::Q6_K>(
+                    q_compute, d_output, D_MODEL, VOCAB_SIZE, d_hc_mixed_q8, d_logits);
+            } else {
+                mm_t2<GGMLType::Q6_K>(d_output, D_MODEL, VOCAB_SIZE, d_hc_mixed_q8, d_logits);
+            }
+            for (int32_t offset = 0; offset < NT; offset += 2) {
+                gpu::launch_topk5_f32_t2(q_compute, d_logits + offset * VOCAB_SIZE, VOCAB_SIZE,
+                                         d_v_topk + offset * G_TOPK_CHUNKS * 5, G_TOPK_CHUNKS);
+            }
             q_compute.memcpy(h_v_topk, d_v_topk, static_cast<size_t>(NT) * G_TOPK_CHUNKS * 5 * sizeof(gpu::TopKEntry));
             if (!qsa_gpu_off()) {
                 // One D2H for the K/V of both tokens of every sparse-attention layer: the host
@@ -1607,7 +1699,7 @@ struct Qwen4GpuEngine::Impl {
                 // refreshed from it after the graph has run.
                 q_compute.memcpy(h_v_qsa_kv_step, d_v_qsa_kv_step,
                                  static_cast<size_t>(N_QSA_LAYERS) * NT * 2 * N_KV_HEADS * HEAD_DIM * sizeof(uint16_t));
-                if (std::getenv("QWEN4_QSA_SELFCHECK")) {
+                if (NT == 2 && std::getenv("QWEN4_QSA_SELFCHECK")) {
                     // Diagnostics only: the last layer's float KQV of both tokens and the
                     // position the graph ran at, compared with the host attention afterwards.
                     q_compute.memcpy(h_v_kqv_gpu, d_qsa_kqv_out, static_cast<size_t>(NT) * N_Q_HEADS * HEAD_DIM * sizeof(float));
@@ -1667,10 +1759,9 @@ struct Qwen4GpuEngine::Impl {
         return true;
     }
 
-    // One two-token verification through the recorded graph, plus the host work it waits for.
-    // Fills capture.topk (row 0: the token after tokens[0]) and capture.topk2 (row 1: after
-    // tokens[1]) when given, else copies both logit rows; capture.residuals gets both rows.
-    void run_verify_step(Qwen4State & host_state, const int32_t * tokens, float * out_logits, ForwardCapture & capture) {
+    template<int NT = 2>
+    void run_verify_step(Qwen4State & host_state, const int32_t * tokens, float * out_logits,
+                         ForwardCapture & capture, TopK5 * extra = nullptr) {
         using clk = std::chrono::steady_clock;
         const auto us = [](clk::time_point a, clk::time_point b) {
             return std::chrono::duration<double, std::micro>(b - a).count();
@@ -1680,18 +1771,18 @@ struct Qwen4GpuEngine::Impl {
         const auto t_pre = clk::now();
 
         const size_t emb_row_bytes = (static_cast<size_t>(D_MODEL) / 256) * sizeof(BlockQ5_K);
-        for (int32_t t = 0; t < 2; ++t) {
+        for (int32_t t = 0; t < NT; ++t) {
             dequantize_row(GGMLType::Q5_K,
                            weights->token_embd.data + static_cast<size_t>(tokens[t]) * emb_row_bytes,
                            h_v_emb_pin + static_cast<size_t>(t) * D_MODEL, D_MODEL);
         }
         float * h_ple = host_state.scratch.ple_emb.data();
-        ple_hash_and_gather(*weights, host_state.ple, tokens, 2, h_ple);
-        std::memcpy(h_v_ple_pin, h_ple, static_cast<size_t>(2) * PLE_EMB_DIM * sizeof(float));
-        h_v_pos_p[0]  = start_pos;
-        h_v_pos_p[1]  = start_pos + 1;
-        h_v_ring_p[0] = recr_conv_ring_pos[0];
-        h_v_ring_p[1] = (recr_conv_ring_pos[0] + 1) & gpu::SSM_CONV_RING_MASK;
+        ple_hash_and_gather(*weights, host_state.ple, tokens, NT, h_ple);
+        std::memcpy(h_v_ple_pin, h_ple, NT * PLE_EMB_DIM * sizeof(float));
+        for (int32_t row = 0; row < NT; ++row) {
+            h_v_pos_p[row] = start_pos + row;
+            h_v_ring_p[row] = (recr_conv_ring_pos[0] + row) & gpu::SSM_CONV_RING_MASK;
+        }
         // Every swap decided up to two steps ago is in the table from now on, and nothing younger.
         if (promo_batch >= 2) {
             const uint64_t visible = promo_batch - 2;
@@ -1739,7 +1830,7 @@ struct Qwen4GpuEngine::Impl {
         }
         decode_ptr_updates.count = 0;
         g_promo_jobs.clear();
-        adapt_promo_k(2);
+        adapt_promo_k(NT);
         token_promos = 0;
         if (current_fwd_id % PROMO_AGING_TOKENS == 0) {
             for (auto & sm : slots) sm.freq >>= 1;
@@ -1760,8 +1851,8 @@ struct Qwen4GpuEngine::Impl {
 
         const auto t0 = clk::now();
         const bool want_sparse = !qsa_gpu_off() && qsa_sel_gpu() &&
-                                 !qsa_dense_fits(start_pos + 2, qsa_stage_rows);
-        if (want_sparse && !g2_sparse_recorded) {
+                                 !qsa_dense_fits(start_pos + NT, qsa_stage_rows);
+        if (NT == 2 && want_sparse && !g2_sparse_recorded) {
             q_compute.wait_and_throw();
             std::string rerr;
             if (!record_verify_graph_pair(rerr, true)) {
@@ -1770,10 +1861,21 @@ struct Qwen4GpuEngine::Impl {
             g2_sparse_recorded = true;
         }
         const bool use_sparse = want_sparse && g2_sparse_recorded;
-        ExecGraph & graph = use_sparse
-            ? ((g2_exec_sparse_alt && d_ple_conv_hist != g2_ple_main_sparse) ? *g2_exec_sparse_alt : *g2_exec_sparse)
-            : ((g2_exec_alt && d_ple_conv_hist != g2_ple_main) ? *g2_exec_alt : *g2_exec);
-        auto ev = host_graphs.submit(graph);
+        ExecGraph * graph;
+        if constexpr (NT == 4) {
+            auto & selected = g4_sparse[d_ple_conv_hist != g2_ple_main];
+            if (!selected) {
+                q_compute.wait_and_throw();
+                std::string error;
+                if (!record_verify_graph<4>(error, selected, true)) throw std::runtime_error(error);
+            }
+            graph = selected.get();
+        } else {
+            graph = use_sparse
+                ? (d_ple_conv_hist != g2_ple_main_sparse ? g2_exec_sparse_alt : g2_exec_sparse).get()
+                : (d_ple_conv_hist != g2_ple_main ? g2_exec_alt : g2_exec).get();
+        }
+        auto ev = host_graphs.submit(*graph);
         st.verify_pre_ms += us(t_pre, t0) * 1e-3;
         const auto t1 = clk::now();
 
@@ -1813,55 +1915,44 @@ struct Qwen4GpuEngine::Impl {
                 host_flag_raise(h_v_flag[il]);
                 continue;
             }
-            for (int32_t t = 0; t < 2; ++t) {
-                moe_host_service_pkg(il, t, h_v_pkg[il] + static_cast<size_t>(t) * CTRL_BYTES,
-                                     h_v_rows[il] + static_cast<size_t>(t) * D_MODEL,
-                                     pending_promo_il, pending_promo_e, false);
-            }
-            {
-                // The CPU experts of both tokens in one parallel region; each row keeps the
-                // accumulation order of its own routing (bit-identical to two separate calls).
-                const uint8_t * pkg0 = h_v_pkg[il];
-                const uint8_t * pkg1 = pkg0 + CTRL_BYTES;
-                const int32_t n0 = reinterpret_cast<const int32_t *>(pkg0 + 68)[0];
-                const int32_t n1 = reinterpret_cast<const int32_t *>(pkg1 + 68)[0];
-                const int32_t n_tasks = n0 + n1;
-                float * rows_out[2] = {h_v_rows[il], h_v_rows[il] + D_MODEL};
-                if (n0 > 0) std::memset(rows_out[0], 0, D_MODEL * sizeof(float));
-                if (n1 > 0) std::memset(rows_out[1], 0, D_MODEL * sizeof(float));
-                if (n_tasks > 0) {
-                    const float * xs[2] = {
-                        reinterpret_cast<const float *>(pkg0 + gpu::CTRL_PKG_HDR_BYTES),
-                        reinterpret_cast<const float *>(pkg1 + gpu::CTRL_PKG_HDR_BYTES)};
-                    int32_t ids[2 * N_EXPERTS_USED], tok[2 * N_EXPERTS_USED];
-                    float w[2 * N_EXPERTS_USED];
-                    for (int32_t m = 0; m < n0; ++m) {
-                        ids[m] = reinterpret_cast<const int32_t *>(pkg0 + 72)[m];
-                        tok[m] = 0;
-                        w[m]   = reinterpret_cast<const float *>(pkg0 + 104)[m];
-                    }
-                    for (int32_t m = 0; m < n1; ++m) {
-                        ids[n0 + m] = reinterpret_cast<const int32_t *>(pkg1 + 72)[m];
-                        tok[n0 + m] = 1;
-                        w[n0 + m]   = reinterpret_cast<const float *>(pkg1 + 104)[m];
-                    }
-                    const auto tc = clk::now();
-                    moe_cpu_subset_rows_f32(weights->layers[il], xs, 2, ids, tok, w, n_tasks, rows_out);
-                    const int32_t bin = n_tasks >= 3 ? 2 : n_tasks - 1;
-                    st.moe_cpu_us[bin] += us(tc, clk::now());
-                    ++st.moe_cpu_n[bin];
+            int32_t ids[NT * N_EXPERTS_USED], row_ids[NT * N_EXPERTS_USED];
+            float coefficients[NT * N_EXPERTS_USED];
+            const float * inputs[NT];
+            float * outputs[NT];
+            int32_t tasks = 0;
+            uint32_t mask = 0x80u;
+            const bool add_all = NT == 4 && il < PLE_LAYER;
+            for (int32_t row = 0; row < NT; ++row) {
+                const auto * package = h_v_pkg[il] + row * CTRL_BYTES;
+                outputs[row] = h_v_rows[il] + row * D_MODEL;
+                inputs[row] = reinterpret_cast<const float *>(package + gpu::CTRL_PKG_HDR_BYTES);
+                moe_host_service_pkg(il, row, package, outputs[row], pending_promo_il, pending_promo_e, false);
+                const int32_t misses = *reinterpret_cast<const int32_t *>(package + 68);
+                if (misses || add_all) std::fill_n(outputs[row], D_MODEL, 0.0f);
+                if (misses) mask |= 2u << row;
+                for (int32_t index = 0; index < misses; ++index) {
+                    ids[tasks] = reinterpret_cast<const int32_t *>(package + 72)[index];
+                    coefficients[tasks] = reinterpret_cast<const float *>(package + 104)[index];
+                    row_ids[tasks++] = row;
                 }
-                // Rows of both tokens first, the flag last: the wait kernels read after they see it.
-                if (n_tasks > 0) host_publish();
-                host_flag_raise_val(h_v_flag[il], 0x80u | (n0 > 0 ? 2u : 0u) | (n1 > 0 ? 4u : 0u));
             }
+            if (tasks) {
+                const auto started = clk::now();
+                moe_cpu_subset_rows_f32(weights->layers[il], inputs, NT, ids, row_ids, coefficients, tasks, outputs);
+                const int32_t bin = std::min(tasks, 3) - 1;
+                st.moe_cpu_us[bin] += us(started, clk::now());
+                ++st.moe_cpu_n[bin];
+            }
+            if (tasks || add_all) host_publish();
+            host_flag_raise_val(h_v_flag[il], add_all ? 1u : mask);
             moe_us += us(tb, clk::now());
-            for (int32_t t = 0; t < 2; ++t) {
+            for (int32_t t = 0; t < NT; ++t) {
                 const uint8_t * pkg = h_v_pkg[il] + static_cast<size_t>(t) * CTRL_BYTES;
                 const int32_t   n_misses = reinterpret_cast<const int32_t *>(pkg + 68)[0];
                 const int32_t * miss_ids = reinterpret_cast<const int32_t *>(pkg + 72);
                 for (int32_t m = 0; m < n_misses; ++m) graph_promotion(il, miss_ids[m]);
             }
+            promo_submit(il);
             pending_promo_il = -1;
             pending_promo_e  = -1;
         }
@@ -1882,11 +1973,11 @@ struct Qwen4GpuEngine::Impl {
             // h_v_qsa_kv_step; bring the host KV cache (and pinned host pages if >= stage) up to date.
             constexpr size_t KV1_BYTES = static_cast<size_t>(N_KV_HEADS) * HEAD_DIM * sizeof(uint16_t);
             for (int32_t k = 0; k < N_QSA_LAYERS; ++k) {
-                qsa_stage_written(k, start_pos, start_pos + 2);
+                qsa_stage_written(k, start_pos, start_pos + NT);
                 const uint16_t * src = h_v_qsa_kv_step
-                    + static_cast<size_t>(k) * 2 * 2 * N_KV_HEADS * HEAD_DIM;
+                    + static_cast<size_t>(k) * NT * 2 * N_KV_HEADS * HEAD_DIM;
                 auto & qsa_st = host_state.qsa[k];
-                for (int32_t t = 0; t < 2; ++t) {
+                for (int32_t t = 0; t < NT; ++t) {
                     const uint16_t * row = src + static_cast<size_t>(t) * 2 * N_KV_HEADS * HEAD_DIM;
                     std::memcpy(qsa_st.ensure_k_slot(start_pos + t), row, KV1_BYTES);
                     std::memcpy(qsa_st.ensure_v_slot(start_pos + t), row + N_KV_HEADS * HEAD_DIM, KV1_BYTES);
@@ -1895,9 +1986,9 @@ struct Qwen4GpuEngine::Impl {
                     }
                 }
             }
-            if (start_pos + 1 >= qsa_stage_rows) host_publish();
+            if (start_pos + NT > qsa_stage_rows) host_publish();
         }
-        if (!qsa_gpu_off() && qsa_selfcheck()) {
+        if (NT == 2 && !qsa_gpu_off() && qsa_selfcheck()) {
             // Compare the last layer's two causal attention rows with the CPU selector and
             // attention. Use the GPU's scores so rounding at the top-k cutoff is shared.
             constexpr int32_t KQV = N_Q_HEADS * HEAD_DIM;
@@ -1931,7 +2022,13 @@ struct Qwen4GpuEngine::Impl {
         bool timed_out = false;
         double wait_moe = 0.0, wait_qsa = 0.0;
         for (int32_t il = 0; il < N_LAYERS; ++il) {
-            wait_moe += h_v_spins[2 * il][0];
+            if constexpr (NT == 4) {
+                const auto * spins = h_v_spins[2 * il];
+                wait_moe += *std::max_element(spins, spins + NT);
+                for (int32_t row = 1; row < NT; ++row) timed_out |= h_v_tmo[2 * il][row] != 0;
+            } else {
+                wait_moe += h_v_spins[2 * il][0];
+            }
             for (int32_t t = 0; t < 2; ++t) timed_out = timed_out || h_v_tmo[2 * il + t][0] != 0;
         }
         for (int32_t k = 0; k < N_QSA_LAYERS; ++k) {
@@ -1983,6 +2080,10 @@ struct Qwen4GpuEngine::Impl {
         if (capture.topk && capture.topk2) {
             merge_topk(h_v_topk, *capture.topk);
             merge_topk(h_v_topk + G_TOPK_CHUNKS * 5, *capture.topk2);
+            if constexpr (NT == 4) {
+                merge_topk(h_v_topk + 2 * G_TOPK_CHUNKS * 5, extra[0]);
+                merge_topk(h_v_topk + 3 * G_TOPK_CHUNKS * 5, extra[1]);
+            }
             capture.topk_filled = true;
         } else {
             // A caller that wants the whole distributions pays one more copy.
@@ -1992,11 +2093,11 @@ struct Qwen4GpuEngine::Impl {
                                        static_cast<size_t>(VOCAB_SIZE) * sizeof(float));
         }
         if (capture.residuals) {
-            constexpr size_t bytes = 2 * static_cast<size_t>(HC_DIM) * sizeof(float);
+            constexpr size_t bytes = NT * static_cast<size_t>(HC_DIM) * sizeof(float);
             q_compute.memcpy(h_io_stage, d_res_hc, bytes).wait_and_throw();
             std::memcpy(capture.residuals, h_io_stage, bytes);
         }
-        for (int32_t & pos : recr_conv_ring_pos) pos = (pos + 2) & gpu::SSM_CONV_RING_MASK;
+        for (int32_t & pos : recr_conv_ring_pos) pos = (pos + NT) & gpu::SSM_CONV_RING_MASK;
         ++st.verify_steps;
         st.verify_host_ms += us(t1, t2) * 1e-3;
         st.verify_tail_ms += us(t2, t3) * 1e-3;
@@ -2006,7 +2107,7 @@ struct Qwen4GpuEngine::Impl {
         st.verify_wait_qsa_ms += wait_qsa * 1.43e-3;
 
         // The graph is done, so no router can still reference the slot being rewritten.
-        promo_submit(g_promo_jobs);
+        promo_submit();
         ghost_submit();
         st.verify_post_ms += us(t3, clk::now()) * 1e-3;
     }
@@ -2016,6 +2117,10 @@ struct Qwen4GpuEngine::Impl {
     void promo_thread_loop() {
         std::vector<PromoJob> jobs;
         std::vector<PromoFlight> flying;
+        const int32_t piece_kb = promo_piece_kb();
+        const size_t promo_piece = piece_kb > 0 ? static_cast<size_t>(piece_kb) * 1024 : EXP_TOTAL_BYTES;
+        const double promo_pause = piece_kb > 0 && promo_rate() > 0
+            ? static_cast<double>(promo_piece) / promo_rate() : 0.0;
         // `failed` copies are recorded as such: the slot then goes back to the free list and
         // the expert stays on the CPU path. A failed copy is never reported as landed.
         const auto report = [&](const PromoFlight & f, bool failed) {
@@ -2043,55 +2148,51 @@ struct Qwen4GpuEngine::Impl {
                 promo_flying += static_cast<int32_t>(jobs.size());
             }
             bool failed_this_round = false;
-            auto poll_flying = [&]() {
-                for (size_t i = 0; i < flying.size();) {
-                    bool done = false, failed = false;
-                    try {
+            for (size_t i = 0; i < flying.size();) {
+                bool done = false, failed = false;
+                try {
+#ifdef QWEN4_ZE_COPY
+                    if (expert_copies) done = expert_copies->complete(flying[i].buf);
+                    else
+#endif
                         done = flying[i].ev.get_info<sycl::info::event::command_execution_status>() ==
                                sycl::info::event_command_status::complete;
-                    } catch (...) {
-                        // A copy that failed reports an error status, and so does an event that was
-                        // never created (the submit threw): neither is a completion.
-                        done = true;
-                        failed = true;
-                    }
-                    if (!done && now_us() - flying[i].t_submit > PROMO_COPY_TIMEOUT_US) {
-                        done = true;
-                        failed = true;
-                    }
-                    if (done) {
-                        failed_this_round = failed_this_round || failed;
-                        {
-                            std::lock_guard<std::mutex> lk(promo_mu);
-                            promo_dma_us += now_us() - flying[i].t_submit;
-                        }
-                        report(flying[i], failed);
-                        flying[i] = flying.back();
-                        flying.pop_back();
-                    } else {
-                        ++i;
-                    }
+                } catch (...) {
+                    // A copy that failed reports an error status, and so does an event that was
+                    // never created (the submit threw): neither is a completion.
+                    done = true;
+                    failed = true;
                 }
-            };
-            poll_flying();
-            // A swap is copied in pieces of QWEN4_PROMO_PIECE_KB (32; 0 = whole). Copied whole, a
+                if (!done && now_us() - flying[i].t_submit > PROMO_COPY_TIMEOUT_US) {
+                    done = true;
+                    failed = true;
+                }
+                if (done) {
+                    if (failed) promo_broken.store(true, std::memory_order_relaxed);
+                    failed_this_round = failed_this_round || failed;
+                    {
+                        std::lock_guard<std::mutex> lk(promo_mu);
+                        promo_dma_us += now_us() - flying[i].t_submit;
+                    }
+                    report(flying[i], failed);
+                    flying[i] = flying.back();
+                    flying.pop_back();
+                } else {
+                    ++i;
+                }
+            }
+            // A swap is copied in pieces of QWEN4_PROMO_PIECE_KB (0 = whole). Copied whole, a
             // 1.625 MiB transfer costs the kernels of the next step ~120 us whatever the engine,
-            // the pacing or its timing (reproduced in a standalone DMA benchmark); in pieces of at
-            // most 32 KB the same bytes cost a few times less. Cumulative wall-clock pacing at
-            // QWEN4_PROMO_RATE_MBPS (0 = unpaced; capped by MAX_BATCH_US so promo_wait_batch never
-            // stalls the step start) avoids bursting PCIe against long-context host KV and bridge I/O.
-            const size_t promo_piece = promo_piece_kb() > 0 ? static_cast<size_t>(promo_piece_kb()) * 1024 : EXP_TOTAL_BYTES;
+            // the pacing or its timing. In pieces of at
+            // most 32 KB the same bytes cost a few times less. QWEN4_PROMO_RATE_MBPS=<MB/s> adds a
+            // pause after every piece while the queue is not behind.
             const size_t n_jobs = jobs.size();
-            const int32_t cfg_rate = promo_piece_kb() > 0 ? promo_rate() : 0;
-            constexpr double MAX_BATCH_US = 11000.0;
-            const double total_batch_bytes = static_cast<double>(n_jobs) * static_cast<double>(EXP_TOTAL_BYTES);
-            const double eff_rate_mbps = cfg_rate > 0
-                ? std::max(static_cast<double>(cfg_rate), total_batch_bytes / MAX_BATCH_US)
-                : 0.0;
-            const auto batch_t0 = std::chrono::steady_clock::now();
-            size_t bytes_sent = 0;
             for (size_t ji = 0; ji < n_jobs; ++ji) {
                 const PromoJob & j = jobs[ji];
+                if (promo_broken.load(std::memory_order_relaxed)) {
+                    report({j.slot, j.buf, j.batch, now_us(), {}}, true);
+                    continue;
+                }
                 const double t0 = now_us();
                 pack_expert_bytes(weights->layers[j.layer], j.exp, h_promo_ring[j.buf]);
                 const double t1 = now_us();
@@ -2099,34 +2200,38 @@ struct Qwen4GpuEngine::Impl {
                 bool failed = fault_inject() == Fault::CopyFail;   // QWEN4_FAULT_INJECT=copy_fail
                 if (!failed) {
                     try {
+#ifdef QWEN4_ZE_COPY
+                        if (expert_copies) {
+                            expert_copies->submit(j.buf, j.dst, h_promo_ring[j.buf], EXP_TOTAL_BYTES, promo_piece);
+                        } else
+#endif
                         for (size_t off = 0; off < EXP_TOTAL_BYTES; off += promo_piece) {
                             const size_t len = std::min(promo_piece, EXP_TOTAL_BYTES - off);
-                            f.ev = q_promo->memcpy(j.dst + off, h_promo_ring[j.buf] + off, len);
-                            bytes_sent += len;
-                            if (eff_rate_mbps > 0.0 && promo_jobs_size() == 0) {
-                                const double want_us = static_cast<double>(bytes_sent) / eff_rate_mbps;
-                                const double got_us = std::chrono::duration<double, std::micro>(
-                                    std::chrono::steady_clock::now() - batch_t0).count();
-                                const double ahead_us = want_us - got_us;
-                                if (ahead_us >= 85.0) {
-                                    std::this_thread::sleep_for(
-                                        std::chrono::microseconds(static_cast<int64_t>(ahead_us - 45.0)));
+                            if (promo_pause <= 0.0) {
+                                f.ev = q_promo->memcpy(j.dst + off, h_promo_ring[j.buf] + off, len);
+                            } else {
+                                const auto tp = std::chrono::steady_clock::now();
+                                f.ev = q_promo->memcpy(j.dst + off, h_promo_ring[j.buf] + off, len);
+                                // Not behind: leave the piece its share of time. Behind: catch up.
+                                const bool behind = (n_jobs - ji) + promo_jobs_size() > 6;
+                                const double left = promo_pause - std::chrono::duration<double, std::micro>(
+                                    std::chrono::steady_clock::now() - tp).count();
+                                if (!behind && left > 0.0) {
+                                    std::this_thread::sleep_for(std::chrono::microseconds(static_cast<int64_t>(left)));
                                 }
                             }
                         }
                     } catch (...) {
                         failed = true;
+                        promo_broken.store(true, std::memory_order_relaxed);
                     }
                 }
                 failed_this_round = failed_this_round || failed;
                 if (failed) report(f, true);
                 else       flying.push_back(f);
-                {
-                    std::lock_guard<std::mutex> lk(promo_mu);
-                    promo_pack_us += t1 - t0;
-                    promo_queue_us += now_us() - t1;
-                }
-                poll_flying();
+                std::lock_guard<std::mutex> lk(promo_mu);
+                promo_pack_us += t1 - t0;
+                promo_queue_us += now_us() - t1;
             }
             jobs.clear();
             // Copies that keep failing mean the device or its copy queue is gone.
@@ -2138,6 +2243,16 @@ struct Qwen4GpuEngine::Impl {
     void promo_thread_start() {
         if (promo_th.joinable()) return;
         q_promo = std::make_unique<sycl::queue>(ctx, dev, sycl::property::queue::in_order{});
+#ifdef QWEN4_ZE_COPY
+        if (!fast_disabled("ze_copy") && !std::getenv("QWEN4_PROMO_RATE_MBPS")) {
+            try {
+                auto copies = std::make_unique<gpu::ExpertCopyQueue>();
+                if (copies->init(ctx, dev, PROMO_RING_ENTRIES)) expert_copies = std::move(copies);
+            } catch (const std::exception & error) {
+                std::fprintf(stderr, "Using SYCL for expert transfers (%s)\n", error.what());
+            }
+        }
+#endif
         promo_th = std::thread(&Impl::promo_thread_loop, this);
     }
 
@@ -2150,6 +2265,9 @@ struct Qwen4GpuEngine::Impl {
         }
         promo_cv.notify_one();
         promo_th.join();
+#ifdef QWEN4_ZE_COPY
+        expert_copies.reset();
+#endif
         if (d_ghost) {
             sycl::free(d_ghost, q_compute);
             d_ghost = nullptr;
@@ -2161,10 +2279,15 @@ struct Qwen4GpuEngine::Impl {
         std::lock_guard<std::mutex> lk(promo_mu);
         return promo_jobs.size();
     }
-    static int32_t promo_piece_kb() { return env_int("QWEN4_PROMO_PIECE_KB", 32); }
+    int32_t promo_piece_kb() const {
+#ifdef QWEN4_ZE_COPY
+        if (expert_copies) return env_int("QWEN4_PROMO_PIECE_KB", 16);
+#endif
+        return env_int("QWEN4_PROMO_PIECE_KB", 32);
+    }
     static int32_t promo_rate() { return env_int("QWEN4_PROMO_RATE_MBPS", 0); }
-    // A miss is promoted at its k-th occurrence (see promotion_choose). QWEN4_PROMO_K fixes k.
-    // Otherwise k adapts to the swap traffic: a decode text whose experts do not fit the cache
+    // A miss is promoted at its k-th occurrence (see promotion_choose).
+    // With QWEN4_PROMO_K=0, k adapts to the swap traffic. A text whose experts do not fit the cache
     // (long agent contexts) promotes ~14 experts per token row at k = 3, more than the paced
     // swap thread copies in a step, and evicts them again before they pay for their copies.
     static constexpr uint32_t PROMO_K_MIN = 3, PROMO_K_MAX = 8;
@@ -2175,7 +2298,7 @@ struct Qwen4GpuEngine::Impl {
     int32_t promo_adapt_age = 0;
     int32_t promo_rows_last = 0;
     static int32_t promo_k_fixed() {
-        static const int32_t k = env_int("QWEN4_PROMO_K", 0);
+        static const int32_t k = env_int("QWEN4_PROMO_K", 3);
         return k;
     }
     uint32_t promo_k() const {
@@ -2184,6 +2307,7 @@ struct Qwen4GpuEngine::Impl {
     // Called at the start of a graph step with its token rows; token_promos still counts the
     // swaps decided during the previous step.
     void adapt_promo_k(int32_t rows) {
+        if (promo_k_fixed() > 0) return;
         if (promo_rows_last > 0) {
             const double per_row = static_cast<double>(token_promos) / promo_rows_last;
             promo_row_ema += (per_row - promo_row_ema) / PROMO_ADAPT_STEPS;
@@ -2295,16 +2419,27 @@ struct Qwen4GpuEngine::Impl {
     uint64_t ghost_issued = 0, ghost_unpaced = 0;
     bool ghost_stop = false;
 
-    // Hands the swaps decided during the last graph to the swap thread as one batch.
-    void promo_submit(std::vector<PromoJob> & job_list) {
+    void promo_submit(int32_t current_layer = N_LAYERS) {
+        const bool finished = current_layer == N_LAYERS;
+        auto ready = g_promo_jobs.begin();
+        if (!finished) {
+            ready = std::partition(ready, g_promo_jobs.end(), [current_layer](const PromoJob & job) {
+                return job.previous_layer >= current_layer;
+            });
+            if (ready == g_promo_jobs.end()) return;
+        }
         {
             std::lock_guard<std::mutex> lk(promo_mu);
-            const uint64_t b = promo_batch++;
-            promo_total[b & 3] = job_list.size();
-            promo_donec[b & 3] = 0;
-            for (PromoJob & j : job_list) promo_jobs.push_back(j);
+            promo_total[promo_batch & 3] += g_promo_jobs.end() - ready;
+            promo_jobs.insert(promo_jobs.end(), ready, g_promo_jobs.end());
+            if (finished) {
+                ++promo_batch;
+                promo_total[promo_batch & 3] = 0;
+                promo_donec[promo_batch & 3] = 0;
+            }
         }
-        job_list.clear();
+        if (ready == g_promo_jobs.end()) return;
+        g_promo_jobs.erase(ready, g_promo_jobs.end());
         promo_cv.notify_one();
     }
 
@@ -2411,16 +2546,14 @@ struct Qwen4GpuEngine::Impl {
         promo_apply_upto(UINT64_MAX);
     }
 
-    // Command-graph decoding: same choice as trigger_decode_promotion, but the expert is packed
-    // on the main thread while the GPU works on the next layers and the copy is issued by the
-    // swap thread once the graph has finished.
     void graph_promotion(int32_t il, int32_t e) {
         int32_t r = -1;
-        const int32_t cand = promotion_choose(il, e, -1, r);
+        int32_t previous_layer = -1;
+        const int32_t cand = promotion_choose(il, e, -1, r, &previous_layer);
         if (cand < 0) return;
         // No sync-path event owns this copy: the swap thread reports its completion.
         h_promo_slot[r] = -1;
-        g_promo_jobs.push_back(PromoJob{cand, r, il, e, slots[cand].ptr, promo_batch});
+        g_promo_jobs.push_back(PromoJob{cand, r, il, e, slots[cand].ptr, promo_batch, previous_layer});
         ++st.moe_promotions;
         ++st.graph_promos;
     }
@@ -2438,11 +2571,6 @@ struct Qwen4GpuEngine::Impl {
     std::array<bool, PROMO_RING_ENTRIES> h_promo_busy{};
     std::array<int32_t, PROMO_RING_ENTRIES> h_promo_slot;
 
-    // Background submitter for expert swaps (command-graph decoding). The main thread picks
-    // the slot and packs the expert into a ring buffer; this thread only issues the device copy
-    // and reports its completion, so no driver call sits on the decode critical path. A copy is
-    // only issued after the graph has finished: every router of the running step still sees the
-    // evicted expert in the table it was launched with.
     std::mutex promo_mu;
     std::condition_variable promo_cv;
     std::vector<PromoJob> promo_jobs;      // guarded by promo_mu
@@ -2469,11 +2597,10 @@ struct Qwen4GpuEngine::Impl {
     double promo_pack_us = 0.0, promo_dma_us = 0.0, promo_queue_us = 0.0; // guarded by promo_mu
     std::thread promo_th;
     std::unique_ptr<sycl::queue> q_promo;
+#ifdef QWEN4_ZE_COPY
+    std::unique_ptr<gpu::ExpertCopyQueue> expert_copies;
+#endif
     bool promo_stop = false;
-    // Swaps are handed over once per step. A step may start at most PROMO_QUOTA swaps, which is
-    // at most half the ring, so a swap is never dropped for a timing reason, and the table of
-    // step s always contains exactly the swaps decided up to step s-1: the cache evolution does
-    // not depend on how fast the copies happen to land.
     std::vector<PromoJob> g_promo_jobs;
     uint64_t promo_batch = 0;
     int32_t token_promos = 0;
@@ -2485,8 +2612,11 @@ struct Qwen4GpuEngine::Impl {
     // in parallel, and PF_DEV_STAGES device buffers for experts that are not promoted.
     static constexpr int PF_STREAM_GROUP = 8;
     static constexpr int PF_DEV_STAGES = 2 * PF_STREAM_GROUP;
+    static_assert(PF_STREAM_GROUP <= gpu::MOE_XMX_PREP_EXPERTS);
     std::array<uint8_t *, 2 * PF_STREAM_GROUP> h_prefill_exp{};
     std::array<uint8_t *, PF_DEV_STAGES> d_stage_exp{};
+    sycl::half * d_moe_xmx_a = nullptr;
+    sycl::half * d_moe_xmx_b = nullptr;
 
     // CPU experts of a prefill MoE layer (buffers reused across layers), and the CPU set the
     // process had before setup_bridge pinned this thread to one core: the prefill region gives
@@ -2537,6 +2667,13 @@ struct Qwen4GpuEngine::Impl {
     std::array<float *, N_RECR_LAYERS> d_recr_ssm_state{};
     float * d_first_ple_hist = nullptr;
     std::array<float *, N_RECR_LAYERS> d_first_ssm{};
+    static constexpr size_t recurrent_size = static_cast<size_t>(SSM_DT_RANK) * SSM_D_STATE * SSM_D_STATE;
+    static constexpr size_t recurrent_total = recurrent_size * N_RECR_LAYERS;
+    static constexpr size_t ple_history_size = PLE_CONV_HIST * HC_DIM;
+    static constexpr size_t index_tail_size = (IDX_KPOOL - 1) * IDX_DIM;
+    float * d_later_ssm = nullptr;
+    float * d_later_ple_hist = nullptr;
+    float * d_middle_tail = nullptr;
     std::array<int32_t, PLE_NGRAM - 1> first_ple_tokens{};
     std::array<float *, N_QSA_LAYERS> d_qsa_tail_k_raw{};
     std::array<uint16_t *, N_QSA_LAYERS> d_qsa_pooled_k{};
@@ -2654,10 +2791,10 @@ struct Qwen4GpuEngine::Impl {
         static const bool off = std::getenv("QWEN4_QSA_HCACHE_OFF") != nullptr;
         return off;
     }
-    // Cache size in blocks for a context of C rows (QWEN4_QSA_HCACHE_BLOCKS, power of two >= 16).
-    static int32_t qsa_hc_blocks_for(int32_t) {
-        const int32_t n = env_int("QWEN4_QSA_HCACHE_BLOCKS", 1024);
-        return (n < 4 * gpu::QSA_HCACHE_WAYS || (n & (n - 1))) ? 0 : n;
+    // Keep the full expert budget on shorter inputs unless a block cache is requested.
+    static int32_t qsa_hc_blocks_for(int32_t context) {
+        const int32_t n = env_int("QWEN4_QSA_HCACHE_BLOCKS", 0);
+        return (n < 4 * gpu::QSA_HCACHE_WAYS || n > context / IDX_KPOOL || (n & (n - 1))) ? 0 : n;
     }
     // Adds the block cache of layer qi to a KV source and returns it.
     gpu::QsaKvSource with_hcache(gpu::QsaKvSource kv, int32_t qi) const {
@@ -3033,7 +3170,8 @@ struct Qwen4GpuEngine::Impl {
         return true;
     }
 
-    int32_t promotion_choose(int32_t il, int32_t e, int32_t exclude_layer, int32_t & ring_idx) {
+    int32_t promotion_choose(int32_t il, int32_t e, int32_t exclude_layer, int32_t & ring_idx,
+                             int32_t * previous_layer = nullptr) {
         ring_idx = -1;
         // QWEN4_STATIC_DECODE_CACHE=1 freezes the expert cache during decode: both decode
         // paths then see the same hits and misses, so their tokens must be identical.
@@ -3072,6 +3210,7 @@ struct Qwen4GpuEngine::Impl {
 
         miss_freq[il][e] = 0;
         auto & sm = slots[cand];
+        if (previous_layer) *previous_layer = sm.layer;
         if (sm.layer >= 0 && sm.exp >= 0) {
             miss_freq[sm.layer][sm.exp] = 0;
         }
@@ -3463,7 +3602,22 @@ struct Qwen4GpuEngine::Impl {
             }
         }
         const int32_t B = std::max(1, opts.max_batch);
-        const int32_t decode_rows = w.mtp ? 2 : 1;
+        if (w.mtp && B >= 4 && !opts.bridge && !opts.profile && !opts.trace && opts.routing_replay_path.empty() &&
+            opts.routing_dump_path.empty() && mtp_use_graph() && !std::getenv("QWEN4_NO_VERIFY_GRAPH") &&
+            !std::getenv("QWEN4_NO_MTP_GPU") && !std::getenv("QWEN4_MTP_SELFCHECK") && !qsa_selfcheck() &&
+            qsa_sel_gpu() && !qsa_gpu_off() && use_packed_gdn(true) && use_packed_output(true) &&
+            !xmx_output_enabled() && !fast_disabled("hc") && !fast_disabled("hcwait") &&
+            !fast_disabled("hccomb2") && !fast_disabled("gdn2") && !fast_disabled("qsaprep2")) {
+            // A zero threshold forces wide verification. Only enable it for an
+            // explicit integer so an empty or malformed setting stays opt-in.
+            if (const char * value = std::getenv("QWEN4_MTP_ADAPT_MARGIN")) {
+                const char * end = value + std::strlen(value);
+                int32_t margin = -1;
+                const auto parsed = std::from_chars(value, end, margin);
+                if (parsed.ec == std::errc{} && parsed.ptr == end && margin >= 0) draft_margin = margin;
+            }
+        }
+        const int32_t decode_rows = draft_margin >= 0 ? 4 : (w.mtp ? 2 : 1);
         const int32_t C = std::max(1, opts.max_ctx);
         max_blocks = (C + IDX_KPOOL - 1) / IDX_KPOOL;
         idx_score_chunk = std::min(B, 32);
@@ -3539,7 +3693,7 @@ struct Qwen4GpuEngine::Impl {
                 }
             };
 
-            auto place = [&](const TensorRef & tr) -> const uint8_t * {
+            auto place = [&](const TensorRef & tr) -> uint8_t * {
                 off = align_up(off, 64);
                 const size_t my_off = off;
                 const size_t gpu_nb = gpu::gpu_dense_tensor_bytes(tr);
@@ -3703,8 +3857,8 @@ struct Qwen4GpuEngine::Impl {
         std::array<size_t, N_RECR_LAYERS> off_recr_conv{}, off_recr_ssm{};
         for (int i = 0; i < N_RECR_LAYERS; ++i) {
             off_recr_conv[i] = alloc2(static_cast<size_t>(gpu::SSM_CONV_RING) * SSM_CONV_DIM * sizeof(float));
-            off_recr_ssm[i]  = alloc2(static_cast<size_t>(SSM_DT_RANK) * SSM_D_STATE * SSM_D_STATE * sizeof(float));
         }
+        for (auto & offset : off_recr_ssm) offset = alloc2(recurrent_size * sizeof(float));
         std::array<size_t, N_QSA_LAYERS> off_qsa_tail{}, off_qsa_pk{};
         for (int i = 0; i < N_QSA_LAYERS; ++i) {
             off_qsa_tail[i] = alloc2(static_cast<size_t>(IDX_KPOOL - 1) * IDX_DIM * sizeof(float));
@@ -3814,6 +3968,7 @@ struct Qwen4GpuEngine::Impl {
         const size_t u_idx_scores   = push_u(u_qsa_p2, static_cast<size_t>(idx_score_chunk) * max_blocks * sizeof(float));
         const size_t u_qsa_kqv_out  = push_u(u_qsa_p2, static_cast<size_t>(B) * N_Q_HEADS * HEAD_DIM * sizeof(float));
         const size_t u_qsa_kqv_q8   = push_u(u_qsa_p2, static_cast<size_t>(B) * (N_Q_HEADS * HEAD_DIM / 32) * sizeof(gpu::BlockQ8_1));
+        const size_t verify_qsa_bytes = u_qsa_p2;
         constexpr size_t PF_ROWS = static_cast<size_t>(N_KV_HEADS) * PF_ATTN_SPLITS * GQA_GROUP;
         const size_t u_pf_sel_pos   = push_u(u_qsa_p2, static_cast<size_t>(idx_score_chunk) * gpu::QSA_SEL_MAX * sizeof(int32_t));
         const size_t u_pf_sel_blk   = push_u(u_qsa_p2, static_cast<size_t>(idx_score_chunk) * IDX_TOP_BLOCKS * sizeof(int32_t));
@@ -3838,6 +3993,7 @@ struct Qwen4GpuEngine::Impl {
         const size_t u_sh_hid_q8    = push_u(u_moe, static_cast<size_t>(decode_rows) * (D_FF_SHEXP / 32) * sizeof(gpu::BlockQ8_1));
         const size_t u_hit_hid_q8   = push_u(u_moe, static_cast<size_t>(decode_rows) * N_EXPERTS_USED * (D_FF_EXP / 32) * sizeof(gpu::BlockQ8_1));
         const size_t u_cpu_out      = push_u(u_moe, static_cast<size_t>(decode_rows) * D_MODEL * sizeof(float));
+        const size_t verify_moe_bytes = u_moe;
         const size_t u_moe_hid_q8   = push_u(u_moe, static_cast<size_t>(B) * N_EXPERTS_USED * (D_FF_EXP / 32) * sizeof(gpu::BlockQ8_1));
         const size_t u_bucket_tiles = push_u(u_moe, static_cast<size_t>(max_bucket_tiles) * sizeof(gpu::PrefillBucketTile));
         const size_t u_gpu_slot_msk = push_u(u_moe, static_cast<size_t>(B) * sizeof(uint8_t));
@@ -3845,6 +4001,14 @@ struct Qwen4GpuEngine::Impl {
         const size_t u_slot_list    = push_u(u_moe, static_cast<size_t>(B) * N_EXPERTS_USED * sizeof(int32_t));
         std::array<size_t, PF_DEV_STAGES> u_stage_exp{};
         for (auto & o : u_stage_exp) o = push_u(u_moe, EXP_TOTAL_BYTES);
+        const size_t u_pf_cpu_out = u_stage_exp[0];
+        u_moe = std::max(u_moe, u_pf_cpu_out + static_cast<size_t>(B) * D_MODEL * sizeof(float));
+        const bool pack_moe_xmx = moe_xmx_prepare_enabled() && o.vram_cache_mb > 0 && B >= gpu::XMX_PREFILL_MIN_ROWS;
+        size_t u_moe_xmx_a = 0, u_moe_xmx_b = 0;
+        if (pack_moe_xmx) {
+            u_moe_xmx_a = push_u(u_moe, gpu::MOE_XMX_PREP_TILES * gpu::MOE_XMX_A_HALVES * sizeof(sycl::half));
+            u_moe_xmx_b = push_u(u_moe, PF_STREAM_GROUP * gpu::MOE_XMX_B_HALVES * sizeof(sycl::half));
+        }
         // Prefill shared-expert temporaries complete on q_compute into d_block_out before d_tok_exp is written;
         // d_pf_cpu_moe_out (16 MiB at B=2048) is uploaded on in-order q_compute after all d_stage_exp (26 MiB) kernels finish.
         size_t u_moe_p1 = u_moe, u_moe_p2 = u_moe;
@@ -3853,10 +4017,13 @@ struct Qwen4GpuEngine::Impl {
         const size_t u_pf_sh_out    = push_u(u_moe_p1, static_cast<size_t>(B) * D_MODEL * sizeof(float));
         const size_t u_pf_sh_hid_q8 = push_u(u_moe_p1, static_cast<size_t>(B) * (D_FF_SHEXP / 32) * sizeof(gpu::BlockQ8_1));
         const size_t u_tok_exp      = push_u(u_moe_p2, static_cast<size_t>(B) * N_EXPERTS_USED * D_MODEL * sizeof(float));
-        const size_t u_pf_cpu_out   = u_stage_exp[0];
         u_moe = std::max(u_moe_p1, u_moe_p2);
 
-        const size_t union_bytes = std::max({u_hc, u_ple, u_gdn, u_qsa, u_moe});
+        size_t verify_bytes = std::max({u_ple, u_gdn, verify_qsa_bytes, verify_moe_bytes});
+        const size_t later_ssm = decode_rows == 4 ? push_u(verify_bytes, 2 * recurrent_total * sizeof(float)) : 0;
+        const size_t later_ple = decode_rows == 4 ? push_u(verify_bytes, 2 * ple_history_size * sizeof(float)) : 0;
+        const size_t middle_tail = decode_rows == 4 ? push_u(verify_bytes, N_QSA_LAYERS * index_tail_size * sizeof(float)) : 0;
+        const size_t union_bytes = std::max({u_hc, u_ple, u_gdn, u_qsa, u_moe, verify_bytes});
         const size_t off_union   = alloc2(union_bytes);
         size_t off_first_ple = 0;
         std::array<size_t, N_RECR_LAYERS> off_first_ssm{};
@@ -3945,6 +4112,11 @@ struct Qwen4GpuEngine::Impl {
         d_union_bytes    = union_bytes;
 
         auto uf = [&](size_t uo) -> float *    { return reinterpret_cast<float *>(d_union_base + uo); };
+        if (decode_rows == 4) {
+            d_later_ssm = uf(later_ssm);
+            d_later_ple_hist = uf(later_ple);
+            d_middle_tail = uf(middle_tail);
+        }
         auto ui = [&](size_t uo) -> int32_t *  { return reinterpret_cast<int32_t *>(d_union_base + uo); };
         auto uu = [&](size_t uo) -> uint16_t * { return reinterpret_cast<uint16_t *>(d_union_base + uo); };
 
@@ -4013,6 +4185,8 @@ struct Qwen4GpuEngine::Impl {
         d_pf_shexp_out     = uf(u_pf_sh_out);
         d_pf_shexp_hidden_q8 = reinterpret_cast<gpu::BlockQ8_1 *>(d_union_base + u_pf_sh_hid_q8);
         d_pf_cpu_moe_out   = uf(u_pf_cpu_out);
+        d_moe_xmx_a = pack_moe_xmx ? reinterpret_cast<sycl::half *>(d_union_base + u_moe_xmx_a) : nullptr;
+        d_moe_xmx_b = pack_moe_xmx ? reinterpret_cast<sycl::half *>(d_union_base + u_moe_xmx_b) : nullptr;
 
         // Pool 3: Strata MoE expert cache (split across up to 3 chunks <= 4 GiB each)
         std::memset(slot_of, -1, sizeof(slot_of));
@@ -4182,7 +4356,7 @@ struct Qwen4GpuEngine::Impl {
                 q_compute.memcpy(d_qsa_tail_k_raw[qi], prefix.qsa_tail[qi].data(),
                                  prefix.qsa_tail[qi].size() * sizeof(float));
             }
-            // Rows after the checkpoint will be rewritten: drop every cached host block.
+            // Rows after the checkpoint will be rewritten. Drop every cached host block.
             qsa_hc_invalidate();
             q_compute.wait_and_throw();
         } catch (...) {
@@ -4556,6 +4730,45 @@ struct Qwen4GpuEngine::Impl {
         }
         return false;
     }
+    static bool use_packed_gdn(bool sparse) {
+        return sparse && !fast_disabled("t2") && !fast_disabled("gdnpack");
+    }
+
+    static bool use_packed_output(bool sparse) {
+        return sparse && !fast_disabled("t2") && !fast_disabled("outpack");
+    }
+
+    static bool xmx_output_enabled() {
+        static const bool enabled = [] {
+            const char * value = std::getenv("QWEN4_XMX_OUT_T2");
+            return value && std::strcmp(value, "1") == 0 && !gpu::xmx_disabled();
+        }();
+        return enabled;
+    }
+
+    void project_output_t2(const uint8_t * weights, const gpu::BlockQ8_1 * input, bool sparse) {
+        if (use_packed_output(sparse) && xmx_output_enabled()) gpu::XmxOutputQ8::project(q_compute, weights, input, d_block_out);
+        else if (use_packed_output(sparse)) gpu::fast::PackedOutputQ8::project(q_compute, weights, input, d_block_out);
+        else mm_t2<GGMLType::Q8_0>(weights, SSM_VAL_DIM, D_MODEL, input, d_block_out);
+    }
+
+    void set_verify_layout(bool sparse) {
+        const bool packed = use_packed_gdn(sparse);
+        const bool output_packed = use_packed_output(sparse);
+        for (auto & layer : d_layers) {
+            if (layer.output_packed != output_packed) {
+                auto * weights = layer.ssm_out ? layer.ssm_out : layer.attn_output;
+                if (xmx_output_enabled()) gpu::XmxOutputQ8::layout(q_compute, weights, output_packed);
+                else gpu::fast::PackedOutputQ8::layout(q_compute, weights, output_packed);
+                if (layer.attn_q) gpu::fast::PackedQkvQ8::layout(q_compute, layer.attn_q, output_packed);
+                layer.output_packed = output_packed;
+            }
+            if (!layer.attn_qkv_gate || layer.qkv_gate_packed == packed) continue;
+            gpu::fast::launch_gdn_q5_layout(q_compute, layer.attn_qkv_gate, packed);
+            layer.qkv_gate_packed = packed;
+        }
+    }
+
     template <GGMLType W>
     void mm_t1(const uint8_t * w, int32_t n_in, int32_t n_out, const gpu::BlockQ8_1 * x_q8, float * y) {
         const char * what = (W == GGMLType::Q8_0) ? "q8" : ((W == GGMLType::Q6_K) ? "q6" : "q5");
@@ -4617,13 +4830,19 @@ struct Qwen4GpuEngine::Impl {
         if (fast_disabled("t2")) gpu::launch_matmul_q8_1_batch<W>(q_compute, w, n_in, n_out, x_q8, y, n_out, 2, true);
         else                     gpu::fast::launch_matmul_q8_1_t2_fast<W>(q_compute, w, n_in, n_out, x_q8, y);
     }
-    void bf16_t2(const uint8_t * w, int32_t n_in, int32_t n_out, const float * x, float * y) {
-        if (fast_disabled("t2")) gpu::launch_matmul(q_compute, GGMLType::BF16, w, n_in, n_out, x, n_in, y, n_out, 2);
-        else                     gpu::fast::launch_matmul_bf16_t2_fast(q_compute, w, n_in, n_out, x, y);
+    void bf16_t2(const uint8_t * w, int32_t n_in, int32_t n_out, const float * x, float * y,
+                 const uint8_t * extra_w, int32_t extra_rows, float * extra_y) {
+        if (fast_disabled("t2")) {
+            gpu::launch_matmul(q_compute, GGMLType::BF16, w, n_in, n_out, x, n_in, y, n_out, 2);
+            if (extra_rows) gpu::launch_matmul(q_compute, GGMLType::BF16, extra_w, n_in, extra_rows, x, n_in, extra_y, extra_rows, 2);
+        } else {
+            gpu::fast::launch_matmul_bf16_t2_fast(q_compute, w, n_in, n_out, x, y, extra_w, extra_rows, extra_y);
+        }
     }
     void ple_rmsnorm(const float * x, const float * w, float * dst, int32_t n_groups_total, int32_t n_streams_mod,
                      int32_t group_dim) {
-        if (fast_disabled("ple") || n_groups_total > 2 * HC_MULT)
+        // The fast PLE kernels are validated for the single-token graph only.
+        if (fast_disabled("ple") || n_groups_total > HC_MULT)
             gpu::launch_grouped_rmsnorm(q_compute, x, w, dst, n_groups_total, n_streams_mod, group_dim);
         else           plefast::launch_grouped_rmsnorm_fast(q_compute, x, w, dst, n_groups_total, n_streams_mod, group_dim);
     }
@@ -4631,7 +4850,7 @@ struct Qwen4GpuEngine::Impl {
         // QWEN4_PLE_DOUBLE=1: the gate sum in double precision, for tensor comparisons between
         // kernel variants (see launch_ple_gate). Off by default: it changes the tokens slightly.
         static const bool dbl = std::getenv("QWEN4_PLE_DOUBLE") != nullptr;
-        const bool fast = !fast_disabled("ple") && n_tokens <= 2;
+        const bool fast = !fast_disabled("ple") && n_tokens == 1;
         if (fast) { if (dbl) plefast::launch_ple_gate_fast<true>(q_compute, key, query, val, gated, n_tokens);
                     else      plefast::launch_ple_gate_fast<false>(q_compute, key, query, val, gated, n_tokens); }
         else      { if (dbl) gpu::launch_ple_gate<true>(q_compute, key, query, val, gated, n_tokens);
@@ -4679,6 +4898,22 @@ struct Qwen4GpuEngine::Impl {
             uint32_t * spins_out = nullptr,
             uint32_t * tmo_out = nullptr) {
         const int32_t down_rows = has_inject ? HC_DOWN_INJ_ROWS : HC_LOW_RANK;
+        if (n_tokens == 4) {
+            gpu::hcfast::launch_hc_combine_rmsnorm_f32_batch<4>(
+                q_compute, d_res_in, pending_block_out, pending_extra_add, d_inject_in, w_norm, d_hc_xn,
+                wait_flag, wait_bound, spins_out, tmo_out, wait_flag ? d_hit_plan : nullptr);
+            gpu::hcfast::launch_hc_down_f32_t2<2>(
+                q_compute, w_down_inject, down_rows, has_inject, d_hc_xn, d_hc_xn + HC_DIM,
+                d_hc_lo_silu, d_hc_lo_silu + HC_LOW_RANK, d_inject_out, d_inject_out ? d_inject_out + HC_MULT : nullptr);
+            if (has_inject) {
+                gpu::hcnext::launch_hc_up_stream_mix_f32<GGMLType::Q6_K, 4>(
+                    q_compute, w_up, d_hc_lo_silu, d_hc_xn, d_mixed_out, d_mixed_q8_out);
+            } else {
+                gpu::hcfast::launch_hc_up_stream_mix_f32<GGMLType::Q8_0, 4>(
+                    q_compute, w_up, d_hc_lo_silu, d_hc_xn, d_mixed_out, d_mixed_q8_out);
+            }
+            return;
+        }
         if (!fast_disabled("hc")) {
             if (n_tokens == 2 && !fast_disabled("hccomb2")) {
                 gpu::hcfast::launch_hc_combine_rmsnorm_f32_batch<2>(
@@ -5089,13 +5324,13 @@ struct Qwen4GpuEngine::Impl {
                         q_compute, d_idx_q + static_cast<size_t>(c0) * IDX_HEADS * IDX_DIM,
                         d_qsa_pooled_k[qi], d_idx_scores, cnt, max_nv);
                 }
-                gpu::launch_qsa_select_blocks_radix<1>(
+                gpu::launch_qsa_select_blocks_radix<0>(
                     q_compute, d_idx_scores, max_nv, d_pf_sel_blocks, d_pf_sel_pos, d_pf_sel_n,
                     start_pos + c0, nullptr, cnt);
-                gpu::launch_qsa_attn_sel_v3<0, PF_ATTN_SPLITS, gpu::QSA_SPARSE_TILE>(
+                gpu::launch_qsa_sparse_attn<0, PF_ATTN_SPLITS>(
                     q_compute, d_qsa_q + static_cast<size_t>(c0) * QROW, nullptr, kv,
                     d_pf_sel_pos, d_pf_sel_n, d_pf_part_o, d_pf_part_ml, cnt);
-                gpu::launch_qsa_attn_merge_v2<0, PF_ATTN_SPLITS>(
+                gpu::launch_qsa_sparse_merge<0, PF_ATTN_SPLITS>(
                     q_compute, d_pf_part_o, d_pf_part_ml, d_qsa_gate + static_cast<size_t>(c0) * QROW, nullptr,
                     d_qsa_kqv_out + static_cast<size_t>(c0) * QROW,
                     d_qsa_kqv_q8 + static_cast<size_t>(c0) * (QROW / 32), cnt);
@@ -5469,10 +5704,24 @@ struct Qwen4GpuEngine::Impl {
                                      std::chrono::steady_clock::now() - tc0).count()));
     }
 
+    static bool moe_xmx_enabled() {
+        static const bool enabled = [] {
+            const char * value = std::getenv("QWEN4_MOE_XMX");
+            return (!value || std::strcmp(value, "1") == 0) && !gpu::xmx_disabled();
+        }();
+        return enabled;
+    }
+
+    static bool moe_xmx_prepare_enabled() {
+        const char * value = std::getenv("QWEN4_MOE_XMX_PREP");
+        return moe_xmx_enabled() && (!value || std::strcmp(value, "0") != 0);
+    }
+
     void moe_prefill_layer(int32_t il, int32_t n_tokens) {
         flush_promotions();
         const auto & dl = d_layers[il];
         const auto & lw = weights->layers[il];
+        const bool expert_xmx = n_tokens >= gpu::XMX_PREFILL_MIN_ROWS && moe_xmx_enabled();
         const bool prof = opts.profile;
         const auto tr0 = std::chrono::steady_clock::now();
 
@@ -5507,9 +5756,9 @@ struct Qwen4GpuEngine::Impl {
 
         q_dma.ext_oneapi_submit_barrier({ev_router});
         q_dma.memcpy(h_top_idx, d_top_idx, static_cast<size_t>(n_tokens) * N_EXPERTS_USED * sizeof(int32_t));
-        q_dma.memcpy(h_top_w,   d_top_w,   static_cast<size_t>(n_tokens) * N_EXPERTS_USED * sizeof(float));
+        q_dma.memcpy(h_top_w, d_top_w, static_cast<size_t>(n_tokens) * N_EXPERTS_USED * sizeof(float));
         sycl::event ev_top = q_dma.ext_oneapi_submit_barrier();
-        sycl::event ev_x   = q_dma.memcpy(h_x_cpu, d_hc_mixed, x_bytes);
+        sycl::event ev_x = q_dma.memcpy(h_x_cpu, d_hc_mixed, x_bytes);
         (void)ev_x.get_info<sycl::info::event::command_execution_status>();
 
         if (prof) {
@@ -5582,7 +5831,6 @@ struct Qwen4GpuEngine::Impl {
                 ++st.prefill_cpu_experts;
             }
         }
-
         if (!stream_cands.empty()) {
             std::sort(stream_cands.begin(), stream_cands.end(),
                       [](const StreamCand & a, const StreamCand & b) {
@@ -5598,10 +5846,9 @@ struct Qwen4GpuEngine::Impl {
         // (group parity) * PF_STREAM_GROUP + (index in group). Destinations are fixed up front
         // so that all tiles go to the device with the routing lists in one copy.
         const int32_t n_stream = static_cast<int32_t>(stream_plans.size());
-        std::vector<uint8_t *> stream_dst(static_cast<size_t>(n_stream));
         std::vector<int8_t> stream_staged(static_cast<size_t>(n_stream), 0);
         for (int32_t i = 0; i < n_stream; ++i) {
-            const auto & bp = stream_plans[i];
+            auto & bp = stream_plans[i];
             const bool want_promote =
                 (n_free_slots > 0 && layer_cached_cnt[il] < layer_quota) ||
                 (n_free_slots == 0 && bp.count >= 24);
@@ -5617,32 +5864,61 @@ struct Qwen4GpuEngine::Impl {
                 sm.promo_buf_idx = -1;
                 record_slot_ptr(il, bp.exp, sm.ptr, false);
                 ++st.moe_promotions;
-                stream_dst[i] = sm.ptr;
+                bp.gpu_ptr = sm.ptr;
             } else {
-                stream_dst[i] = d_stage_exp[((i / PF_STREAM_GROUP) & 1) * PF_STREAM_GROUP + i % PF_STREAM_GROUP];
+                bp.gpu_ptr = d_stage_exp[((i / PF_STREAM_GROUP) & 1) * PF_STREAM_GROUP + i % PF_STREAM_GROUP];
                 stream_staged[i] = 1;
             }
         }
-        // Tiles of up to PF_TILE tokens: the cached experts first, then each streamed group.
+        // Keep XMX and DP4A tiles contiguous within each DMA group so both kernels can
+        // read the same routing lists and write to the original expert slots.
         constexpr int PF_TILE = 8;
-        std::vector<gpu::PrefillBucketTile> cached_tiles;
-        cached_tiles.reserve(static_cast<size_t>(n_tokens) + N_EXPERTS);
-        auto push_tiles = [&](uint8_t * ptr, int32_t offset, int32_t count) {
-            for (int32_t c0 = 0; c0 < count; c0 += PF_TILE)
-                cached_tiles.push_back({ptr, offset + c0, std::min<int32_t>(PF_TILE, count - c0)});
+        struct TileRange {
+            int32_t begin, xmx_end, end;
+            gpu::MoeXmxPrepGroup prep;
         };
-        for (const auto & bp : cached_plans) push_tiles(bp.gpu_ptr, bp.offset, bp.count);
-        const int32_t n_cached_tiles = static_cast<int32_t>(cached_tiles.size());
-        std::vector<int32_t> group_tile0;
-        for (int32_t i = 0; i < n_stream; ++i) {
-            if (i % PF_STREAM_GROUP == 0) group_tile0.push_back(static_cast<int32_t>(cached_tiles.size()));
-            push_tiles(stream_dst[i], stream_plans[i].offset, stream_plans[i].count);
+        std::vector<gpu::PrefillBucketTile> expert_tiles;
+        expert_tiles.reserve(static_cast<size_t>(n_tokens) + N_EXPERTS);
+        auto append_tile_range = [&](const std::vector<BucketPlan> & plans, int32_t first, int32_t last, bool prepare) {
+            const int32_t begin = static_cast<int32_t>(expert_tiles.size());
+            gpu::MoeXmxPrepGroup prep;
+            auto append_tiles = [&](bool use_xmx, int tile_tokens) {
+                for (int32_t i = first; i < last; ++i) {
+                    const auto & plan = plans[i];
+                    const bool large = expert_xmx && plan.count >= gpu::MOE_XMX_MIN_TOKENS;
+                    if (large != use_xmx) continue;
+                    for (int32_t t = 0; t < plan.count; t += tile_tokens) {
+                        expert_tiles.push_back({plan.gpu_ptr, plan.offset + t,
+                                                std::min(tile_tokens, plan.count - t)});
+                    }
+                    if (use_xmx && prepare) {
+                        const int idx = prep.count++;
+                        prep.weights[idx] = plan.gpu_ptr;
+                        prep.tile_ends[idx] = static_cast<int32_t>(expert_tiles.size()) - begin;
+                    }
+                }
+            };
+            if (expert_xmx) append_tiles(true, gpu::MOE_XMX_TOKENS);
+            const int32_t xmx_end = static_cast<int32_t>(expert_tiles.size());
+            append_tiles(false, PF_TILE);
+            if (xmx_end - begin > gpu::MOE_XMX_PREP_TILES) prep.count = 0;
+            return TileRange{begin, xmx_end, static_cast<int32_t>(expert_tiles.size()), prep};
+        };
+        const auto cached_range = append_tile_range(cached_plans, 0, static_cast<int32_t>(cached_plans.size()), false);
+        std::vector<TileRange> stream_ranges;
+        int32_t n_xmx_tiles = cached_range.xmx_end - cached_range.begin;
+        int32_t n_prepared_tiles = 0;
+        for (int32_t i = 0; i < n_stream; i += PF_STREAM_GROUP) {
+            const auto range = append_tile_range(stream_plans, i, std::min(i + PF_STREAM_GROUP, n_stream),
+                                                 d_moe_xmx_a != nullptr);
+            n_xmx_tiles += range.xmx_end - range.begin;
+            if (range.prep.count) n_prepared_tiles += range.xmx_end - range.begin;
+            stream_ranges.push_back(range);
         }
-        group_tile0.push_back(static_cast<int32_t>(cached_tiles.size()));
 
         // 3. Upload metadata + launch the cached GPU experts, then flush immediately
         const size_t list_bytes = all_toks.size() * sizeof(int32_t);
-        const size_t tile_bytes = cached_tiles.size() * sizeof(gpu::PrefillBucketTile);
+        const size_t tile_bytes = expert_tiles.size() * sizeof(gpu::PrefillBucketTile);
         const size_t mask_bytes = static_cast<size_t>(n_tokens) * sizeof(uint8_t);
         const size_t m_off_s    = align_up(list_bytes, 64);
         const size_t m_off_t    = align_up(m_off_s + list_bytes, 64);
@@ -5657,17 +5933,34 @@ struct Qwen4GpuEngine::Impl {
             q_compute.memcpy(d_slot_list, h_moe_meta + m_off_s, list_bytes);
         }
         if (tile_bytes > 0) {
-            std::memcpy(h_moe_meta + m_off_t, cached_tiles.data(), tile_bytes);
+            std::memcpy(h_moe_meta + m_off_t, expert_tiles.data(), tile_bytes);
             q_compute.memcpy(d_bucket_tiles, h_moe_meta + m_off_t, tile_bytes);
         }
+        auto launch_expert_tiles = [&](const TileRange & range) {
+            const int32_t xmx_count = range.xmx_end - range.begin;
+            const auto * xmx_tiles = d_bucket_tiles + range.begin;
+            if (range.prep.count) {
+                gpu::launch_moe_xmx_pack_b(q_compute, range.prep, d_moe_xmx_b);
+                gpu::launch_moe_gate_up_xmx<true>(q_compute, xmx_tiles, xmx_count, d_tok_list, d_hc_mixed_q8,
+                                                 d_moe_hid_q8, d_moe_xmx_a, d_moe_xmx_b, range.prep);
+            } else {
+                gpu::launch_moe_gate_up_xmx(q_compute, xmx_tiles, xmx_count, d_tok_list, d_hc_mixed_q8, d_moe_hid_q8);
+            }
+            gpu::launch_moe_pf_down<16, gpu::MOE_XMX_TOKENS>(
+                q_compute, xmx_tiles, xmx_count, d_tok_list, d_slot_list, d_moe_hid_q8, d_tok_exp);
+
+            const int32_t dp4a_count = range.end - range.xmx_end;
+            const auto * dp4a_tiles = d_bucket_tiles + range.xmx_end;
+            gpu::launch_moe_pf_gate_up<PF_TILE>(
+                q_compute, dp4a_tiles, dp4a_count, d_tok_list, d_hc_mixed_q8, d_moe_hid_q8);
+            gpu::launch_moe_pf_down<PF_TILE>(
+                q_compute, dp4a_tiles, dp4a_count, d_tok_list, d_slot_list, d_moe_hid_q8, d_tok_exp);
+        };
         const auto tcached0 = std::chrono::steady_clock::now();
-        gpu::launch_moe_pf_gate_up<PF_TILE>(
-            q_compute, d_bucket_tiles, n_cached_tiles, d_tok_list, d_hc_mixed_q8, d_moe_hid_q8);
-        gpu::launch_moe_pf_down<PF_TILE>(
-            q_compute, d_bucket_tiles, n_cached_tiles, d_tok_list, d_slot_list, d_moe_hid_q8, d_tok_exp);
+        launch_expert_tiles(cached_range);
         sycl::event ev_cached = q_compute.ext_oneapi_submit_barrier();
         (void)ev_cached.get_info<sycl::info::event::command_execution_status>();
-        if (prof && n_cached_tiles > 0) {
+        if (prof && cached_range.end > cached_range.begin) {
             ev_cached.wait_and_throw();
             st.prof_pf_moe_gpu_cached_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tcached0).count();
         }
@@ -5686,7 +5979,8 @@ struct Qwen4GpuEngine::Impl {
             cpu_job.setup(lw, h_x_cpu, h_top_w, cpu_buckets.data(), static_cast<int32_t>(cpu_buckets.size()),
                           cpu_toks.data(), cpu_slots.data(), n_tokens, h_cpu_acc);
         }
-        const int n_team = pf_n_cpus > 0 ? pf_n_cpus : std::max(1, omp_get_num_procs());
+        const int available = pf_n_cpus > 0 ? pf_n_cpus : std::max(1, omp_get_num_procs());
+        const int n_team = opts.threads > 0 ? std::min(opts.threads, available) : available;
         static const int pack_env = [] {
             const char * v = std::getenv("QWEN4_PF_PACK_THREADS");
             return v ? std::atoi(v) : 0;
@@ -5728,18 +6022,20 @@ struct Qwen4GpuEngine::Impl {
             dmas.reserve(static_cast<size_t>(gn));
             for (int32_t j = 0; j < gn; ++j) {
                 const int32_t i = g0 + j;
-                sycl::event dma = q_dma.memcpy(stream_dst[i], h_prefill_exp[set + j], EXP_TOTAL_BYTES,
+                sycl::event dma = q_dma.memcpy(stream_plans[i].gpu_ptr, h_prefill_exp[set + j], EXP_TOTAL_BYTES,
                                                stream_staged[i] ? stage_deps : std::vector<sycl::event>{});
                 host_ev[set + j] = dma;
                 host_busy[set + j] = true;
                 dmas.push_back(dma);
             }
+            const auto & range = stream_ranges[g];
+            // A gathers resident activations while the DMA queue transfers the IQ4 weights.
+            if (range.prep.count) {
+                gpu::launch_moe_xmx_pack_a(q_compute, d_bucket_tiles + range.begin, range.xmx_end - range.begin,
+                                           d_tok_list, d_hc_mixed_q8, d_moe_xmx_a);
+            }
             q_compute.ext_oneapi_submit_barrier(dmas);
-            const int32_t t0 = group_tile0[g], nt = group_tile0[g + 1] - group_tile0[g];
-            gpu::launch_moe_pf_gate_up<PF_TILE>(
-                q_compute, d_bucket_tiles + t0, nt, d_tok_list, d_hc_mixed_q8, d_moe_hid_q8);
-            gpu::launch_moe_pf_down<PF_TILE>(
-                q_compute, d_bucket_tiles + t0, nt, d_tok_list, d_slot_list, d_moe_hid_q8, d_tok_exp);
+            launch_expert_tiles(range);
             group_ev[parity] = q_compute.ext_oneapi_submit_barrier();
             group_busy[parity] = true;
             (void)group_ev[parity].get_info<sycl::info::event::command_execution_status>();
@@ -5822,8 +6118,9 @@ struct Qwen4GpuEngine::Impl {
             q_compute.wait_and_throw();
             auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
             const auto tend = std::chrono::steady_clock::now();
-            std::fprintf(stderr, "PFDBG il=%d n=%d cached=%zu stream=%zu cpu=%zu pack=%.2f wait=%.2f submit=%.2f cpu_tail=%.2f drain=%.2f\n",
-                         il, n_tokens, cached_plans.size(), stream_plans.size(), cpu_buckets.size(),
+            std::fprintf(stderr, "PFDBG il=%d n=%d cached=%zu stream=%zu cpu=%zu xmx_tiles=%d dp4a_tiles=%zu prepared_tiles=%d pack=%.2f wait=%.2f submit=%.2f cpu_tail=%.2f drain=%.2f\n",
+                         il, n_tokens, cached_plans.size(), stream_plans.size(), cpu_buckets.size(), n_xmx_tiles,
+                         expert_tiles.size() - n_xmx_tiles, n_prepared_tiles,
                          pf_pack_ms, pf_wait_ms, ms(tstr0, tsub1), ms(tsub1, tcpu1), ms(tcpu1, tend));
         }
 
@@ -5849,15 +6146,17 @@ struct Qwen4GpuEngine::Impl {
             int32_t n_tokens,
             float * out_logits,
             const DebugDumpOpts * dbg,
-            ForwardCapture & capture) {
+            ForwardCapture & capture,
+            TopK5 * extra = nullptr) {
+        if (capture.mtp_res) capture.mtp_res_filled = false;
         if (n_tokens <= 0) return;
         const int32_t max_ctx = std::min(opts.max_ctx, host_state.max_ctx);
         if (host_state.n_pos < 0 || host_state.n_pos > max_ctx || n_tokens > max_ctx - host_state.n_pos) {
             throw std::out_of_range("the requested tokens exceed the GPU context capacity");
         }
-        const bool verify_pair = capture.first_logits != nullptr;
+        const bool verify_pair = capture.first_logits != nullptr || extra;
         if (verify_pair) {
-            assert(n_tokens == 2 && out_logits && d_first_ple_hist);
+            assert((n_tokens == 2 || (extra && n_tokens == 4)) && d_first_ple_hist);
             first_ple_tokens = {host_state.ple.prev_tokens.back(), tokens[0]};
         }
         ++current_fwd_id;
@@ -5897,6 +6196,9 @@ struct Qwen4GpuEngine::Impl {
         // The last row determines whether the graph needs sparse selection or host KV pages.
         const bool dense_qsa = qsa_dense_fits(host_state.n_pos + n_tokens, qsa_stage_rows);
         const bool graph_qsa = dense_qsa || (!qsa_gpu_off() && qsa_sel_gpu());
+        const bool verify_graph = g2_exec && graph_qsa && verify_pair && !has_dbg && !opts.profile && !bridge_step;
+        if (extra && !verify_graph) throw std::runtime_error("adaptive MTP requires a verification graph");
+        set_verify_layout(verify_graph && !dense_qsa);
         if (g_exec && graph_qsa && n_tokens == 1 && !has_dbg && !opts.profile && !bridge_step &&
             !capture.first_logits && !capture.residuals) {
             run_graph_step(host_state, tokens[0], out_logits, capture);
@@ -5905,8 +6207,12 @@ struct Qwen4GpuEngine::Impl {
             return;
         }
         // MTP verification of a token pair: dense graph (<= 2K) or sparse graph (2K..256K).
-        if (g2_exec && graph_qsa && verify_pair && !has_dbg && !opts.profile && !bridge_step) {
-            run_verify_step(host_state, tokens, out_logits, capture);
+        if (verify_graph) {
+            if (n_tokens == 4) {
+                run_verify_step<4>(host_state, tokens, out_logits, capture, extra);
+            } else {
+                run_verify_step<2>(host_state, tokens, out_logits, capture);
+            }
             host_state.n_pos += n_tokens;
             return;
         }
@@ -6300,13 +6606,14 @@ struct Qwen4GpuEngine::Impl {
             q_compute.memcpy(h_io_stage, d_res_hc, bytes).wait_and_throw();
             std::memcpy(capture.residuals, h_io_stage, bytes);
         }
-        static const bool mtp_pf_off = std::getenv("QWEN4_NO_MTP_GPU_PREFILL") != nullptr;
-        if (capture.mtp_res && capture.mtp_prev && n_tokens > 1 && !verify_pair && !mtp_pf_off && weights->mtp) {
+        static const bool mtp_pf_off = gpu::xmx_disabled() || std::getenv("QWEN4_NO_MTP_GPU_PREFILL") ||
+                                       std::getenv("QWEN4_NO_MTP_GPU");
+        if (capture.mtp_res && capture.mtp_prev && n_tokens >= gpu::XMX_PREFILL_MIN_ROWS &&
+            !verify_pair && !mtp_pf_off && weights->mtp) {
             std::string err;
             if (!mtp_dense_base && !setup_mtp_dense(*weights, err)) {
                 std::fprintf(stderr, "MTP: draft prefill stays on the host: %s\n", err.c_str());
-            }
-            if (d_mtp.eh_proj) {
+            } else if (d_mtp.eh_proj) {
                 mtp_prefill_eh(n_tokens, capture.mtp_prev, capture.mtp_res);
                 capture.mtp_res_filled = true;
             }
@@ -6368,21 +6675,37 @@ struct Qwen4GpuEngine::Impl {
         }
     }
 
-    void reject_second_token(Qwen4State & host_state) {
-        assert(d_first_ple_hist && host_state.n_pos >= 2);
-        std::swap(d_ple_conv_hist, d_first_ple_hist);
-        d_recr_ssm_state.swap(d_first_ssm);
-        // QSA writes each raw key at pos % IDX_KPOOL. The replacement token
-        // overwrites a rejected tail entry before pooling can read it. If the
-        // rejected token finished a block, n_pos hides that pooled key until
-        // the replacement recomputes it from the three committed tail rows.
-        for (int32_t & pos : recr_conv_ring_pos) pos = (pos + gpu::SSM_CONV_RING - 1) & gpu::SSM_CONV_RING_MASK;
-        host_state.ple.prev_tokens = first_ple_tokens;
-        --host_state.n_pos;
+    void commit_prefix(Qwen4State & host_state, int32_t width, int32_t kept, const int32_t * tokens) {
+        assert(d_first_ple_hist && host_state.n_pos >= width && kept >= 1 && kept <= width);
+        if (kept == width) return;
+        if (kept == 1) {
+            std::swap(d_ple_conv_hist, d_first_ple_hist);
+            d_recr_ssm_state.swap(d_first_ssm);
+            host_state.ple.prev_tokens = first_ple_tokens;
+        } else {
+            q_compute.memcpy(d_recr_ssm_state[0], d_later_ssm + (kept - 2) * recurrent_total,
+                             recurrent_total * sizeof(float));
+            q_compute.memcpy(d_ple_conv_hist, d_later_ple_hist + (kept - 2) * ple_history_size,
+                             ple_history_size * sizeof(float));
+            host_state.ple.prev_tokens = {tokens[kept - 2], tokens[kept - 1]};
+        }
+        const int32_t rejected = width - kept;
+        for (int32_t & pos : recr_conv_ring_pos) {
+            pos = (pos + gpu::SSM_CONV_RING - rejected) & gpu::SSM_CONV_RING_MASK;
+        }
+        host_state.n_pos -= rejected;
         for (int32_t qi = 0; qi < N_QSA_LAYERS; ++qi) {
+            if (width == 4 && kept <= 2) {
+                q_compute.memcpy(d_qsa_tail_k_raw[qi], d_middle_tail + qi * index_tail_size,
+                                 index_tail_size * sizeof(float));
+            }
             if (stage_valid[qi] > host_state.n_pos) stage_valid[qi] = host_state.n_pos;
             if (kv_host_valid[qi] > host_state.n_pos) kv_host_valid[qi] = host_state.n_pos;
         }
+    }
+
+    void reject_second_token(Qwen4State & host_state) {
+        commit_prefix(host_state, 2, 1, nullptr);
     }
 
     // ======================= GPU MTP DRAFT (blk.40) =======================
@@ -6468,7 +6791,7 @@ struct Qwen4GpuEngine::Impl {
     uint8_t ** d_mtp_slot_ptrs = nullptr;
     // Host side
     float *   h_mtp_prev_res = nullptr;
-    float *   h_mtp_emb      = nullptr;   // 2 x D_MODEL, the dequantized embedding rows
+    float *   h_mtp_emb      = nullptr;
     int32_t * h_mtp_pos      = nullptr;
     gpu::TopKEntry * h_mtp_argmax = nullptr;
     float *   h_mtp_cpu_rows  = nullptr;  // [D_MODEL], the CPU experts of the draft
@@ -6498,8 +6821,13 @@ struct Qwen4GpuEngine::Impl {
     int32_t mtp_pos_host = 0;            // next draft position
     int32_t mtp_stage_valid = 0;         // valid draft KV prefix across VRAM and host pages
     int32_t mtp_stage_rows = 0;
+    float * d_mtp_head_partials = nullptr;
+    uint32_t * d_mtp_signs = nullptr;
+    float * d_mtp_sign_scales = nullptr;
+    int32_t * d_mtp_candidates = nullptr;
     std::unique_ptr<ExecGraph> g_mtp1, g_mtp2;
     std::unique_ptr<ExecGraph> g_mtp1_sparse, g_mtp2_sparse;
+    std::array<std::unique_ptr<ExecGraph>, 2> g_mtp_prefix;
     bool mtp_sparse_recorded = false;
     uint64_t mtp_steps = 0;
     static constexpr uint32_t MTP_SPIN_BOUND = 200000;   // ~0.3 s
@@ -6610,7 +6938,7 @@ struct Qwen4GpuEngine::Impl {
             return false;
         }
         const int32_t C = std::max(1, opts.max_ctx);
-        mtp_stage_rows = std::min(C, std::min(qsa_stage_rows, KV_PAGE_TOKENS));
+        mtp_stage_rows = std::min(C, qsa_stage_rows);
         size_t off = 0;
         auto a = [&](size_t bytes) -> size_t { off = align_up(off, 64); const size_t r = off; off += bytes; return r; };
         const size_t o_emb     = a(2 * static_cast<size_t>(D_MODEL) * sizeof(float));
@@ -6655,6 +6983,13 @@ struct Qwen4GpuEngine::Impl {
         const size_t o_argmax    = a(gpu::mtp::ARGMAX_CHUNKS * sizeof(gpu::TopKEntry));
         const size_t o_slotp   = a(static_cast<size_t>(N_EXPERTS) * sizeof(uint8_t *));
         const size_t o_pkg     = a(2 * MTP_PKG_BYTES);
+        const int shortlist = env_int("QWEN4_MTP_SHORTLIST", 0);
+        const bool signs = shortlist == 2;
+        const size_t o_partials = shortlist && !signs ? a(VOCAB_SIZE * 4 * sizeof(float)) : 0;
+        const size_t o_signs = signs ? a(VOCAB_SIZE * gpu::mtp::SIGN_WORDS * sizeof(uint32_t)) : 0;
+        const size_t o_sign_scales = signs ? a(VOCAB_SIZE * sizeof(float)) : 0;
+        const int candidate_count = signs ? gpu::mtp::SIGN_CANDIDATES : gpu::mtp::MTP_BUCKETS * gpu::mtp::MTP_KEEP;
+        const size_t o_candidates = shortlist ? a(candidate_count * sizeof(int32_t)) : 0;
         mtp_hc_blocks = C > mtp_stage_rows ? qsa_hc_blocks_for(C) : 0;
         const size_t mtp_hc_bytes = static_cast<size_t>(mtp_hc_blocks) * IDX_KPOOL * N_KV_HEADS * HEAD_DIM * sizeof(uint16_t);
         const size_t o_hck     = a(mtp_hc_bytes);
@@ -6674,6 +7009,14 @@ struct Qwen4GpuEngine::Impl {
         auto q8 = [&](size_t o) -> gpu::BlockQ8_1 * { return reinterpret_cast<gpu::BlockQ8_1 *>(base + o); };
         d_mtp_emb = f(o_emb); d_mtp_eh = f(o_eh); d_mtp_eh_q8 = q8(o_ehq8); d_mtp_res = f(o_res);
         d_mtp_xn = f(o_xn); d_mtp_lo = f(o_lo);
+        d_mtp_head_partials = shortlist && !signs ? f(o_partials) : nullptr;
+        d_mtp_signs = signs ? reinterpret_cast<uint32_t *>(base + o_signs) : nullptr;
+        d_mtp_sign_scales = signs ? f(o_sign_scales) : nullptr;
+        if (signs) {
+            gpu::mtp::launch_mtp_pack_signs(q_compute, d_output, d_mtp_signs, d_mtp_sign_scales);
+            q_compute.wait_and_throw();
+        }
+        d_mtp_candidates = shortlist ? reinterpret_cast<int32_t *>(base + o_candidates) : nullptr;
         d_mtp_mixed = f(o_mixed); d_mtp_mixed_q8 = q8(o_mixedq8);
         d_mtp_inject = f(o_inject); d_mtp_block = f(o_block);
         d_mtp_qkv_raw = f(o_qkv); d_mtp_idx_qk = f(o_idx);
@@ -6697,15 +7040,16 @@ struct Qwen4GpuEngine::Impl {
         d_mtp_slot_ptrs = reinterpret_cast<uint8_t **>(base + o_slotp);
         d_mtp_pkg = base + o_pkg;
         if (mtp_hc_blocks > 0) {
-            d_mtp_hc_k = u(o_hck); d_mtp_hc_v = u(o_hcv);
+            d_mtp_hc_k = u(o_hck);
+            d_mtp_hc_v = u(o_hcv);
             d_mtp_hc_tags = reinterpret_cast<int32_t *>(base + o_hctags);
             mtp_hc_invalidate();
             q_compute.wait_and_throw();
         }
 
         h_mtp_prev_res = host_new<float>(2 * HC_DIM);
-        h_mtp_emb      = host_new<float>(2 * D_MODEL);
-        h_mtp_pos      = host_new<int32_t>(2);
+        h_mtp_emb      = host_new<float>(decode_scratch_rows * D_MODEL);
+        h_mtp_pos      = host_new<int32_t>(decode_scratch_rows);
         h_mtp_argmax     = host_new<gpu::TopKEntry>(gpu::mtp::ARGMAX_CHUNKS);
         h_mtp_cpu_rows = host_new<float>(D_MODEL);
         h_mtp_ready    = host_new<uint32_t>(64);
@@ -6767,6 +7111,7 @@ struct Qwen4GpuEngine::Impl {
         g_mtp2.reset();
         g_mtp1_sparse.reset();
         g_mtp2_sparse.reset();
+        for (auto & graph : g_mtp_prefix) graph.reset();
         mtp_sparse_recorded = false;
         mtp_moe_device_only = false;
         free_dev(mtp_scratch_base);
@@ -6885,9 +7230,10 @@ struct Qwen4GpuEngine::Impl {
 
     // Submits the whole draft for n_tokens rows to the current queue.  The recorded command
     // graphs call this while recording; QWEN4_MTP_NO_GRAPH=1 calls it directly.
-    void submit_mtp_launches(int32_t n_tokens, bool sparse = false) {
-        q_compute.memcpy(d_mtp_pos, h_mtp_pos, n_tokens * sizeof(int32_t));
-        q_compute.memcpy(d_mtp_emb, h_mtp_emb, static_cast<size_t>(n_tokens) * D_MODEL * sizeof(float));
+    void submit_mtp_launches(int32_t n_tokens, bool sparse = false, bool kv_only = false) {
+        const int offset = kv_only ? 2 : 0;
+        q_compute.memcpy(d_mtp_pos, h_mtp_pos + offset, n_tokens * sizeof(int32_t));
+        q_compute.memcpy(d_mtp_emb, h_mtp_emb + offset * D_MODEL, static_cast<size_t>(n_tokens) * D_MODEL * sizeof(float));
         const auto & md = d_mtp;
         constexpr int32_t Q_RAW_ROWS  = N_Q_HEADS * HEAD_DIM * 2;
         constexpr int32_t KV_RAW_ROWS = N_KV_HEADS * HEAD_DIM;
@@ -6895,15 +7241,12 @@ struct Qwen4GpuEngine::Impl {
         constexpr int32_t TOTAL_IDX_ROW = (IDX_HEADS + 1) * IDX_DIM;
 
         // ---- embedding rows (uploaded by the step) + enorm -> eh rows -> eh_proj -> res_hc ----
-        gpu::mtp::launch_mtp_rmsnorm_row(q_compute, d_mtp_emb, md.enorm, n_tokens);
-        gpu::mtp::launch_mtp_eh_input(
-            q_compute, d_mtp_emb, d_res_hc, md.hnorm, d_mtp_eh, n_tokens);
         // eh_proj is one 4096 -> 2048 matrix applied to every stream row of every token
         // (matmul_f32(eh_proj, eh_input, res_hc, n_tokens * HC_MULT) on the host).
         const bool mtp_q8 = !fast_disabled("mtpq8");
         if (mtp_q8 && (n_tokens == 1 || n_tokens == 2)) {
-            gpu::mtp::launch_mtp_quantize_rows_q8_1(
-                q_compute, d_mtp_eh, d_mtp_eh_q8, 2 * D_MODEL, n_tokens * HC_MULT);
+            gpu::mtp::launch_mtp_prepare_eh_q8(
+                q_compute, d_mtp_emb, d_res_hc, md.enorm, md.hnorm, d_mtp_eh_q8, n_tokens);
             if (n_tokens == 1) {
                 gpu::mtp::launch_mtp_eh_proj_q5_k_q8_batch<HC_MULT>(
                     q_compute, md.eh_proj, d_mtp_eh_q8, d_mtp_res);
@@ -6912,6 +7255,9 @@ struct Qwen4GpuEngine::Impl {
                     q_compute, md.eh_proj, d_mtp_eh_q8, d_mtp_res);
             }
         } else {
+            gpu::mtp::launch_mtp_rmsnorm_row(q_compute, d_mtp_emb, md.enorm, n_tokens);
+            gpu::mtp::launch_mtp_eh_input(
+                q_compute, d_mtp_emb, d_res_hc, md.hnorm, d_mtp_eh, n_tokens);
             for (int32_t t = 0; t < n_tokens; ++t) {
                 for (int32_t s = 0; s < HC_MULT; ++s) {
                     const size_t group = static_cast<size_t>(t) * HC_MULT + s;
@@ -6930,7 +7276,7 @@ struct Qwen4GpuEngine::Impl {
             float * res = d_mtp_res + res_off;
             float * mixed = d_mtp_mixed + mix_off;
             auto * mixed_q8 = d_mtp_mixed_q8 + static_cast<size_t>(t) * (D_MODEL / 32);
-            const bool last = (t == n_tokens - 1);
+            const bool last = !kv_only && (t == n_tokens - 1);
             gpu::mtp::launch_mtp_hc_combine_rmsnorm(
                 q_compute, res, nullptr, nullptr, md.hc_attn_norm, d_mtp_xn);
             gpu::mtp::launch_mtp_hc_down_q5_k(
@@ -7073,7 +7419,17 @@ struct Qwen4GpuEngine::Impl {
             gpu::mtp::launch_mtp_hc_down_q5_k(
                 q_compute, md.head_down, HC_LOW_RANK, d_mtp_xn, d_mtp_lo, nullptr, false);
             gpu::mtp::launch_mtp_hc_up_mix_q5_k(q_compute, md.head_up, d_mtp_lo, d_mtp_xn, mixed, mixed_q8);
-            mm_t1<GGMLType::Q6_K>(d_output, D_MODEL, VOCAB_SIZE, mixed_q8, d_logits);
+            if (d_mtp_signs) {
+                gpu::mtp::launch_mtp_sign_scores(q_compute, d_mtp_signs, d_mtp_sign_scales, mixed_q8, d_logits);
+                gpu::mtp::launch_mtp_select_candidates<gpu::mtp::SIGN_GROUP>(q_compute, d_logits, d_mtp_candidates);
+                gpu::mtp::launch_mtp_rescore(q_compute, d_output, mixed_q8, d_logits, d_mtp_candidates);
+            } else if (d_mtp_candidates) {
+                gpu::mtp::launch_mtp_head_half<false>(q_compute, d_output, mixed_q8, d_logits, d_mtp_head_partials, nullptr);
+                gpu::mtp::launch_mtp_select_candidates(q_compute, d_logits, d_mtp_candidates);
+                gpu::mtp::launch_mtp_head_half<true>(q_compute, d_output, mixed_q8, d_logits, d_mtp_head_partials, d_mtp_candidates);
+            } else {
+                mm_t1<GGMLType::Q6_K>(d_output, D_MODEL, VOCAB_SIZE, mixed_q8, d_logits);
+            }
             gpu::mtp::launch_mtp_argmax(q_compute, d_logits, d_mtp_argmax);
             q_compute.memcpy(h_mtp_argmax, d_mtp_argmax, gpu::mtp::ARGMAX_CHUNKS * sizeof(gpu::TopKEntry));
             if (sparse) {
@@ -7083,13 +7439,16 @@ struct Qwen4GpuEngine::Impl {
         }
     }
 
-    // Records the draft for n_tokens rows (1 or 2) as one command graph.  Every per-step input
-    // travels through memory: the token rows, the positions and the trunk residual rows.
     bool record_mtp_graph(std::string & err, int32_t n_tokens, std::unique_ptr<ExecGraph> & out, bool sparse = false) {
         namespace syclx = sycl::ext::oneapi::experimental;
         try {
             syclx::command_graph<syclx::graph_state::modifiable> g(q_compute.get_context(), q_compute.get_device());
             g.begin_recording(q_compute);
+            if (n_tokens > 2) {
+                submit_mtp_launches(2, true, true);
+                n_tokens -= 2;
+                q_compute.memcpy(d_res_hc, d_res_hc + 2 * HC_DIM, n_tokens * HC_DIM * sizeof(float));
+            }
             submit_mtp_launches(n_tokens, sparse);
             g.end_recording();
             out.reset(new ExecGraph(g.finalize()));
@@ -7259,6 +7618,43 @@ struct Qwen4GpuEngine::Impl {
         return true;
     }
 
+    void mtp_draft_download(QsaLayerState & target, int32_t from, int32_t pos, float * last_residual) {
+        if (from < 0 || from >= pos || pos > target.max_ctx || pos != mtp_pos_host || pos != mtp_stage_valid) {
+            throw std::logic_error("MTP draft does not cover the generated prefix");
+        }
+        const size_t first_key = static_cast<size_t>(from / IDX_KPOOL) * IDX_DIM;
+        const size_t end_key = static_cast<size_t>(pos / IDX_KPOOL) * IDX_DIM;
+        try {
+            while (from < pos) {
+                const int32_t within = from % KV_PAGE_TOKENS;
+                const int32_t end = from < mtp_stage_rows ? std::min(pos, mtp_stage_rows) : pos;
+                const int32_t count = std::min(end - from, KV_PAGE_TOKENS - within);
+                const size_t bytes = static_cast<size_t>(count) * QSA_KV_ROW * sizeof(uint16_t);
+                if (from < mtp_stage_rows) {
+                    const size_t offset = static_cast<size_t>(from) * QSA_KV_ROW;
+                    q_compute.memcpy(target.ensure_k_slot(from), d_mtp_k_stage + offset, bytes);
+                    q_compute.memcpy(target.ensure_v_slot(from), d_mtp_v_stage + offset, bytes);
+                } else {
+                    const int32_t page = from / KV_PAGE_TOKENS;
+                    const size_t offset = static_cast<size_t>(within) * QSA_KV_ROW;
+                    std::memcpy(target.ensure_k_slot(from), h_mtp_k_pages[page] + offset, bytes);
+                    std::memcpy(target.ensure_v_slot(from), h_mtp_v_pages[page] + offset, bytes);
+                }
+                from += count;
+            }
+            if (end_key > first_key) {
+                q_compute.memcpy(target.pooled_k.data() + first_key, d_mtp_pooled + first_key,
+                                 (end_key - first_key) * sizeof(uint16_t));
+            }
+            q_compute.memcpy(target.tail_k_raw.data(), d_mtp_tail_k, target.tail_k_raw.size() * sizeof(float));
+            q_compute.memcpy(last_residual, d_res_hc, HC_DIM * sizeof(float));
+            q_compute.wait_and_throw();
+        } catch (...) {
+            q_compute.wait();
+            throw;
+        }
+    }
+
     bool mtp_use_graph() const {
         static const bool off = std::getenv("QWEN4_MTP_NO_GRAPH") != nullptr;
         return opts.graph_decode && !off;
@@ -7267,7 +7663,7 @@ struct Qwen4GpuEngine::Impl {
     // One MTP draft step on the GPU: `tokens` / `n_tokens` are the draft input, `residuals` the
     // trunk residual rows (HC_DIM each, one per token row).  Returns the proposal token id, -1
     // when the step failed and -2 when the GPU draft cannot serve these positions.
-    int32_t mtp_draft_step(const int32_t * tokens, const float * residuals, int32_t n_tokens) {
+    int32_t mtp_draft_step(const int32_t * tokens, const float * residuals, int32_t n_tokens, bool prefix = false) {
         if (!mtp_scratch_base || (n_tokens != 1 && n_tokens != 2)) return -1;
         if (mtp_pos_host + n_tokens > opts.max_ctx) return -2;
         mtp_promotions_wait();
@@ -7310,7 +7706,7 @@ struct Qwen4GpuEngine::Impl {
             ok = mtp_moe_device_only || mtp_moe_host(n_tokens);
             q_compute.wait_and_throw();
         } else {
-            ExecGraph & graph = n_tokens == 2
+            ExecGraph & graph = prefix ? *g_mtp_prefix[n_tokens - 1] : n_tokens == 2
                 ? *(want_sparse ? g_mtp2_sparse : g_mtp2)
                 : *(want_sparse ? g_mtp1_sparse : g_mtp1);
             if (mtp_moe_device_only) {
@@ -7373,6 +7769,77 @@ struct Qwen4GpuEngine::Impl {
         mtp_pos_host += n_tokens;
         mtp_stage_valid = mtp_pos_host;
         return b0.id;
+    }
+
+    int32_t draft_pending(const int32_t * pending, int32_t count, const float * residuals) {
+        if (count <= 2) return mtp_draft_step(pending, residuals, count);
+        if (residuals || mtp_pos_host != mtp_stage_valid || mtp_pos_host + 2 > mtp_stage_rows) {
+            throw std::runtime_error("invalid prefix for adaptive MTP");
+        }
+        auto & graph = g_mtp_prefix[count - 3];
+        if (!graph) {
+            std::string error;
+            q_compute.wait_and_throw();
+            if (!record_mtp_graph(error, count, graph, true)) throw std::runtime_error(error);
+        }
+        for (int32_t row = 0; row < 2; ++row) {
+            h_mtp_pos[row + 2] = mtp_pos_host + row;
+            dequantize_row(GGMLType::Q5_K, weights->token_embd.data + static_cast<size_t>(pending[row]) *
+                           (D_MODEL / 256) * sizeof(BlockQ5_K), h_mtp_emb + (row + 2) * D_MODEL, D_MODEL);
+        }
+        mtp_pos_host += 2;
+        mtp_stage_valid = mtp_pos_host;
+        return mtp_draft_step(pending + 2, nullptr, count - 2, true);
+    }
+
+    bool extend_draft(int32_t winner) const {
+        float best = -INFINITY, other = -INFINITY;
+        for (int32_t chunk = 0; chunk < gpu::mtp::ARGMAX_CHUNKS; ++chunk) {
+            const auto candidate = h_mtp_argmax[chunk];
+            if (candidate.id == winner) best = candidate.val;
+            else other = std::max(other, candidate.val);
+        }
+        return best - other >= draft_margin;
+    }
+
+    MtpWindow mtp_verify_window(Qwen4State & state, const int32_t * pending, int32_t count,
+                                const float * residuals, int32_t remaining) {
+        if (draft_margin < 0 || count < 1 || count > 4 || mtp_pos_host + count != state.n_pos + 1) {
+            throw std::runtime_error("adaptive MTP position mismatch");
+        }
+        MtpWindow window;
+        window.tokens[0] = pending[count - 1];
+        window.tokens[1] = draft_pending(pending, count, residuals);
+        if (window.tokens[1] < 0) throw std::runtime_error("the GPU MTP draft failed");
+        const int32_t position = mtp_pos_host;
+        if (remaining >= 3 && !qsa_dense_fits(position, mtp_stage_rows) &&
+            position + 3 <= mtp_stage_rows && extend_draft(window.tokens[1])) {
+            window.width = 4;
+            float * saved_tail = d_res_hc + HC_DIM;
+            static_assert(index_tail_size <= HC_DIM);
+            q_compute.memcpy(saved_tail, d_mtp_tail_k, index_tail_size * sizeof(float));
+            for (int32_t step = 2; step < 4; ++step) {
+                const int32_t row = step == 2 ? (count - 1) % 2 : 0;
+                q_compute.memcpy(d_res_hc, d_mtp_res + row * HC_DIM, HC_DIM * sizeof(float));
+                window.tokens[step] = mtp_draft_step(&window.tokens[step - 1], nullptr, 1);
+                if (window.tokens[step] < 0) throw std::runtime_error("the chained GPU MTP draft failed");
+            }
+            q_compute.memcpy(d_mtp_tail_k, saved_tail, index_tail_size * sizeof(float));
+            mtp_pos_host = mtp_stage_valid = position;
+        }
+        std::array<TopK5, 4> top{};
+        ForwardCapture capture;
+        capture.topk = &top[0];
+        capture.topk2 = &top[1];
+        forward(state, window.tokens.data(), window.width, nullptr, nullptr, capture, &top[2]);
+        if (!capture.topk_filled) throw std::runtime_error("adaptive MTP missing verification results");
+        if (!std::getenv("QWEN4_MTP_FORCE_REJECT")) {
+            while (window.kept < window.width && window.tokens[window.kept] == top[window.kept - 1].id[0]) {
+                ++window.kept;
+            }
+        }
+        window.next = top[window.kept - 1].id[0];
+        return window;
     }
 
     void mtp_logits(const float * mixed, float * out_logits) {
@@ -7635,8 +8102,25 @@ int32_t Qwen4GpuEngine::mtp_draft_step(const int32_t * tokens, const float * res
     return impl_ ? impl_->mtp_draft_step(tokens, residuals, n_tokens) : -1;
 }
 
+bool Qwen4GpuEngine::adaptive_mtp() const {
+    return impl_ && impl_->draft_margin >= 0;
+}
+
+MtpWindow Qwen4GpuEngine::mtp_verify_window(Qwen4State & state, const int32_t * pending, int32_t count,
+                                           const float * residuals, int32_t remaining) {
+    return impl_->mtp_verify_window(state, pending, count, residuals, remaining);
+}
+
+void Qwen4GpuEngine::mtp_commit_window(Qwen4State & state, const MtpWindow & window, bool finished) {
+    impl_->commit_prefix(state, window.width, finished ? 1 : window.kept, window.tokens.data());
+}
+
 bool Qwen4GpuEngine::mtp_draft_sync(const QsaLayerState & st, int32_t pos, int32_t shared_prefix) {
     return impl_ && impl_->mtp_draft_sync(st, pos, shared_prefix);
+}
+
+void Qwen4GpuEngine::mtp_draft_download(QsaLayerState & target, int32_t from, int32_t pos, float * last_residual) {
+    impl_->mtp_draft_download(target, from, pos, last_residual);
 }
 
 GpuStats Qwen4GpuEngine::stats() const {

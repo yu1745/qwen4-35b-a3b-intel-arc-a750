@@ -1614,9 +1614,9 @@ inline void launch_matmul_q8_1_tiled(
 template <GGMLType WType>
 inline void launch_matmul_q8_1_xmx(sycl::queue & q, const uint8_t * w_data, size_t row_bytes, int32_t n_in,
                                    int32_t n_out, const BlockQ8_1 * x_q8, float * y, int32_t y_stride,
-                                   int32_t n_tokens); // dense_prefill_xmx.hpp
+                                   int32_t n_tokens);
 template <GGMLType WType>
-inline bool xmx_matmul_wanted(int32_t n_out, int32_t n_tokens); // dense_prefill_xmx.hpp
+inline bool xmx_matmul_wanted(int32_t n_out, int32_t n_tokens);
 
 template <GGMLType WType>
 inline void launch_matmul_q8_1_batch(
@@ -2303,7 +2303,8 @@ inline void launch_ple_conv1d_silu_update_add(
         float * conv_out,
         float * res_hc,
         int32_t n_tokens,
-        float * first_hist = nullptr) {
+        float * first_hist = nullptr,
+        float * later_hist = nullptr) {
     const size_t global = static_cast<size_t>(HC_DIM);
     q.parallel_for(sycl::nd_range<1>(global, WG_SIZE), [=](sycl::nd_item<1> item) {
         const int32_t c = static_cast<int32_t>(item.get_global_id(0));
@@ -2334,9 +2335,11 @@ inline void launch_ple_conv1d_silu_update_add(
                 h[i] = h[i + 1];
             }
             h[PLE_CONV_HIST - 1] = cur;
-            if (first_hist && t == 0) {
+            float * checkpoint = t == 0 ? first_hist :
+                (later_hist && t < 3 ? later_hist + (t - 1) * PLE_CONV_HIST * HC_DIM : nullptr);
+            if (checkpoint) {
                 for (int i = 0; i < PLE_CONV_HIST; ++i) {
-                    first_hist[i * HC_DIM + c] = h[i];
+                    checkpoint[i * HC_DIM + c] = h[i];
                 }
             }
         }
@@ -3015,7 +3018,8 @@ inline void launch_deltanet_conv_recurrent_t2(
         float * first_ssm_state,    // optional checkpoint of state after token 0
         float * attn_out,           // [2][SSM_VAL_DIM]
         BlockQ8_1 * attn_out_q8 = nullptr, // [2][SSM_VAL_DIM / 32]
-        const int32_t * ring_pos_dev = nullptr) {
+        const int32_t * ring_pos_dev = nullptr,
+        float * final_state = nullptr) {
     constexpr int DEC_WG = 256;
     const float q_scale = 1.0f / sycl::sqrt(static_cast<float>(SSM_D_STATE));
 
@@ -3165,6 +3169,7 @@ inline void launch_deltanet_conv_recurrent_t2(
                     const sycl::float4 del1_v((slm[640 + j] - sum_sk1) * beta1);
                     sv0 = sycl::fma(del1_v, k1a, sv0);
                     sv1 = sycl::fma(del1_v, k1b, sv1);
+                    if (final_state) row4 = reinterpret_cast<sycl::float4 *>(final_state + vh_off + j * SSM_D_STATE);
                     row4[lid]      = sv0;
                     row4[16 + lid] = sv1;
                     const float dot_sq1 =
@@ -4061,7 +4066,11 @@ inline void launch_qsa_prep_pack_t2(
         const float * idx_k_norm_w,
         float * tail_k_raw,
         uint16_t * pooled_k,
-        const int32_t * pos_dev) {
+        const int32_t * pos_dev,
+        uint16_t * kv_step = nullptr,
+        uint16_t * k_stage = nullptr,
+        uint16_t * v_stage = nullptr,
+        int32_t stage_rows = 0) {
     constexpr int32_t Q_RAW_ROWS    = N_Q_HEADS * HEAD_DIM * 2;
     constexpr int32_t KV_RAW_ROWS   = N_KV_HEADS * HEAD_DIM;
     constexpr int32_t TOTAL_QKV_ROW = Q_RAW_ROWS + 2 * KV_RAW_ROWS;
@@ -4193,7 +4202,14 @@ inline void launch_qsa_prep_pack_t2(
                     v[p_blk + 2] = x0 * sn + x1 * cs;
                 }
                 for (int c = 0; c < 16; ++c) {
-                    kh_dst[c * SG_SIZE + lid] = float_to_f16_bits(v[c]);
+                    const int dim = c * SG_SIZE + lid;
+                    const int offset = kh * HEAD_DIM + dim;
+                    const uint16_t bits = float_to_f16_bits(v[c]);
+                    kh_dst[dim] = bits;
+                    if (kv_step) {
+                        kv_step[t * 2 * KV_RAW_ROWS + offset] = bits;
+                        if (pos < stage_rows) k_stage[pos * KV_RAW_ROWS + offset] = bits;
+                    }
                 }
             } else if (sg_t < N_Q_HEADS + 2 * N_KV_HEADS) {
                 const int32_t vh = sg_t - (N_Q_HEADS + N_KV_HEADS);
@@ -4201,7 +4217,13 @@ inline void launch_qsa_prep_pack_t2(
                 uint16_t * vh_dst = reinterpret_cast<uint16_t *>(pkg_t + 2 * Q1_BYTES + KV1_BYTES) + static_cast<size_t>(vh) * HEAD_DIM;
                 for (int c = 0; c < 16; ++c) {
                     const int d = c * SG_SIZE + lid;
-                    vh_dst[d] = float_to_f16_bits(vh_src[d]);
+                    const int offset = vh * HEAD_DIM + d;
+                    const uint16_t bits = float_to_f16_bits(vh_src[d]);
+                    vh_dst[d] = bits;
+                    if (kv_step) {
+                        kv_step[(t * 2 + 1) * KV_RAW_ROWS + offset] = bits;
+                        if (pos < stage_rows) v_stage[pos * KV_RAW_ROWS + offset] = bits;
+                    }
                 }
             } else {
                 if (!idx_q) return;
@@ -4750,36 +4772,25 @@ inline void launch_moe_router_top8_strata_t1(
                     w_sum += sel_w[k];
                 }
             } else {
-                // Top-8 in descending probability, lower id first on equal values. Every lane
-                // owns sixteen probabilities; per round each lane offers its best remaining one
-                // (its global expert id) through local memory, and the winner is found with four
-                // sub-group shuffles instead of sixteen serial SLM reads per lane.
-                bool used[16];
-                for (int c = 0; c < 16; ++c) used[c] = false;
+                #pragma unroll
                 for (int k = 0; k < N_EXPERTS_USED; ++k) {
-                    float local_best = -1.0f;
-                    int32_t local_c = -1;
-                    for (int c = 0; c < 16; ++c) {
-                        if (!used[c] && vals[c] > local_best) {
-                            local_best = vals[c];
-                            local_c = c;
-                        }
+                    float peak = -1.0f;
+                    #pragma unroll
+                    for (int column = 0; column < 16; ++column) peak = sycl::fmax(peak, vals[column]);
+                    peak = sycl::reduce_over_group(sg, peak, sycl::maximum<float>());
+                    int32_t best = N_EXPERTS;
+                    #pragma unroll
+                    for (int column = 15; column >= 0; --column) {
+                        if (vals[column] == peak) best = column * SG_SIZE + lid;
                     }
-                    const int32_t local_e = (local_c >= 0) ? local_c * SG_SIZE + lid : N_EXPERTS;
-                    float g_best = local_best;
-                    int32_t g_idx = local_e;
-                    for (int off = SG_SIZE >> 1; off > 0; off >>= 1) {
-                        const float ov = sycl::select_from_group(sg, g_best, lid ^ off);
-                        const int32_t oe = sycl::select_from_group(sg, g_idx, lid ^ off);
-                        if (ov > g_best || (ov == g_best && oe < g_idx)) {
-                            g_best = ov;
-                            g_idx  = oe;
-                        }
+                    best = sycl::reduce_over_group(sg, best, sycl::minimum<int32_t>());
+                    #pragma unroll
+                    for (int column = 0; column < 16; ++column) {
+                        if (column * SG_SIZE + lid == best) vals[column] = -1.0f;
                     }
-                    if (g_idx == local_e && local_c >= 0) used[local_c] = true;
-                    sel_w[k] = g_best;
-                    sel_i[k] = g_idx;
-                    w_sum += g_best;
+                    sel_w[k] = peak;
+                    sel_i[k] = best;
+                    w_sum += peak;
                 }
             }
 
@@ -5455,118 +5466,47 @@ inline bool topk_better(TopKEntry a, TopKEntry b) {
 }
 
 // `n_chunks` work-groups; work-group c writes its five best entries to out[5c .. 5c+4].
-inline void launch_topk5_f32(
-        sycl::queue & q,
-        const float * x,
-        int32_t n,
-        TopKEntry * out,
-        int32_t n_chunks) {
-    q.submit([&](sycl::handler & h) {
-        sycl::local_accessor<TopKEntry, 1> slm(sycl::range<1>(WG_SIZE * 5), h);
-        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_chunks) * WG_SIZE, WG_SIZE), [=](sycl::nd_item<1> item) {
-            auto slm_ptr = slm.get_multi_ptr<sycl::access::decorated::no>().get();
-            const int32_t tid   = static_cast<int32_t>(item.get_local_id(0));
-            const int32_t chunk = static_cast<int32_t>(item.get_group(0));
-            const int32_t begin = static_cast<int32_t>(static_cast<int64_t>(chunk) * n / n_chunks);
-            const int32_t end   = static_cast<int32_t>(static_cast<int64_t>(chunk + 1) * n / n_chunks);
-            TopKEntry loc[5];
-            for (int k = 0; k < 5; ++k) loc[k] = TopKEntry{0x7fffffff, -3.4e38f};
-            for (int32_t i = begin + tid; i < end; i += WG_SIZE) {
-                const TopKEntry e{i, x[i]};
-                if (topk_better(e, loc[4])) {
-                    int k = 4;
-                    while (k > 0 && topk_better(e, loc[k - 1])) {
-                        loc[k] = loc[k - 1];
-                        --k;
-                    }
-                    loc[k] = e;
-                }
-            }
-            for (int k = 0; k < 5; ++k) slm_ptr[tid * 5 + k] = loc[k];
-            sycl::group_barrier(item.get_group());
-            // Tree merge (7 levels): a single thread walking WG_SIZE * 5 entries five times
-            // costs ~0.3 ms, far more than the scan itself.
-            TopKEntry mine[5];
-            for (int k = 0; k < 5; ++k) mine[k] = loc[k];
-            for (int32_t stride = WG_SIZE / 2; stride > 0; stride >>= 1) {
-                if (tid < stride) {
-                    const TopKEntry * other = slm_ptr + (tid + stride) * 5;
-                    TopKEntry merged[5];
-                    int32_t a = 0, b = 0;
-                    for (int k = 0; k < 5; ++k) {
-                        const bool take_mine = b >= 5 || (a < 5 && topk_better(mine[a], other[b]));
-                        if (take_mine) merged[k] = mine[a++];
-                        else            merged[k] = other[b++];
-                    }
-                    for (int k = 0; k < 5; ++k) mine[k] = merged[k];
-                    for (int k = 0; k < 5; ++k) slm_ptr[tid * 5 + k] = merged[k];
-                }
-                sycl::group_barrier(item.get_group());
-            }
-            if (tid == 0) {
-                for (int k = 0; k < 5; ++k) out[chunk * 5 + k] = mine[k];
-            }
-        });
-    });
-}
-
-// Multi-token batched top-5: one launch covers NT logit rows (bit-exact with NT launch_topk5_f32 calls).
 template <int NT>
 inline void launch_topk5_f32_tn(
-        sycl::queue & q,
-        const float * x,      // [NT][n]
-        int32_t n,
-        TopKEntry * out,      // [NT][n_chunks * 5]
-        int32_t n_chunks) {
-    q.submit([&](sycl::handler & h) {
-        sycl::local_accessor<TopKEntry, 1> slm(sycl::range<1>(WG_SIZE * 5), h);
-        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(NT * n_chunks) * WG_SIZE, WG_SIZE), [=](sycl::nd_item<1> item) {
-            auto slm_ptr = slm.get_multi_ptr<sycl::access::decorated::no>().get();
-            const int32_t tid   = static_cast<int32_t>(item.get_local_id(0));
-            const int32_t grp   = static_cast<int32_t>(item.get_group(0));
-            const int32_t tok   = grp / n_chunks;
-            const int32_t chunk = grp % n_chunks;
-            const float * xt    = x + static_cast<size_t>(tok) * n;
-            const int32_t begin = static_cast<int32_t>(static_cast<int64_t>(chunk) * n / n_chunks);
-            const int32_t end   = static_cast<int32_t>(static_cast<int64_t>(chunk + 1) * n / n_chunks);
-            TopKEntry loc[5];
-            for (int k = 0; k < 5; ++k) loc[k] = TopKEntry{0x7fffffff, -3.4e38f};
-            for (int32_t i = begin + tid; i < end; i += WG_SIZE) {
-                const TopKEntry e{i, xt[i]};
-                if (topk_better(e, loc[4])) {
-                    int k = 4;
-                    while (k > 0 && topk_better(e, loc[k - 1])) {
-                        loc[k] = loc[k - 1];
-                        --k;
+        sycl::queue & q, const float * logits, int32_t n, TopKEntry * out, int32_t n_chunks) {
+    constexpr int threads = 256;
+    q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(NT) * n_chunks * threads, threads),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+            const int32_t group = item.get_group(0);
+            const int32_t thread = item.get_local_id(0);
+            const int32_t chunk = group % n_chunks;
+            const float * row = logits + static_cast<size_t>(group / n_chunks) * n;
+            const int32_t begin = static_cast<int64_t>(chunk) * n / n_chunks;
+            const int32_t end = static_cast<int64_t>(chunk + 1) * n / n_chunks;
+            constexpr TopKEntry empty{INT32_MAX, -3.4e38f};
+            TopKEntry best[5] = {empty, empty, empty, empty, empty};
+            for (int32_t token = begin + thread; token < end; token += threads) {
+                TopKEntry candidate{token, row[token]};
+                #pragma unroll
+                for (int rank = 0; rank < 5; ++rank) {
+                    if (topk_better(candidate, best[rank])) {
+                        const auto previous = best[rank];
+                        best[rank] = candidate;
+                        candidate = previous;
                     }
-                    loc[k] = e;
                 }
             }
-            for (int k = 0; k < 5; ++k) slm_ptr[tid * 5 + k] = loc[k];
-            sycl::group_barrier(item.get_group());
-            TopKEntry mine[5];
-            for (int k = 0; k < 5; ++k) mine[k] = loc[k];
-            for (int32_t stride = WG_SIZE / 2; stride > 0; stride >>= 1) {
-                if (tid < stride) {
-                    const TopKEntry * other = slm_ptr + (tid + stride) * 5;
-                    TopKEntry merged[5];
-                    int32_t a = 0, b = 0;
-                    for (int k = 0; k < 5; ++k) {
-                        const bool take_mine = b >= 5 || (a < 5 && topk_better(mine[a], other[b]));
-                        if (take_mine) merged[k] = mine[a++];
-                        else            merged[k] = other[b++];
-                    }
-                    for (int k = 0; k < 5; ++k) mine[k] = merged[k];
-                    for (int k = 0; k < 5; ++k) slm_ptr[tid * 5 + k] = merged[k];
+            #pragma unroll
+            for (int rank = 0; rank < 5; ++rank) {
+                const float peak = sycl::reduce_over_group(item.get_group(), best[0].val, sycl::maximum<float>());
+                const int32_t id = sycl::reduce_over_group(item.get_group(),
+                    best[0].val == peak ? best[0].id : INT32_MAX, sycl::minimum<int32_t>());
+                if (thread == 0) out[group * 5 + rank] = id == INT32_MAX ? empty : TopKEntry{id, row[id]};
+                if (rank < 4 && best[0].id == id) {
+                    #pragma unroll
+                    for (int slot = 0; slot < 4; ++slot) best[slot] = best[slot + 1];
                 }
-                sycl::group_barrier(item.get_group());
-            }
-            if (tid == 0) {
-                TopKEntry * dst = out + static_cast<size_t>(tok) * n_chunks * 5 + chunk * 5;
-                for (int k = 0; k < 5; ++k) dst[k] = mine[k];
             }
         });
-    });
+}
+
+inline void launch_topk5_f32(sycl::queue & q, const float * x, int32_t n, TopKEntry * out, int32_t n_chunks) {
+    launch_topk5_f32_tn<1>(q, x, n, out, n_chunks);
 }
 
 inline void launch_topk5_f32_t2(sycl::queue & q, const float * x, int32_t n, TopKEntry * out, int32_t n_chunks) {
@@ -5613,7 +5553,6 @@ inline void launch_scatter_tok_exp_f32(
     });
 }
 
-template <int TM = MOE_PREFILL_TM>
 inline void moe_tile_gate_up_swiglu_q8_impl(
         sycl::nd_item<2> item,
         const uint8_t * exp_ptr,
@@ -5630,6 +5569,7 @@ inline void moe_tile_gate_up_swiglu_q8_impl(
     };
     constexpr int MOE_WG  = 512;
     constexpr int MOE_SGS = MOE_WG / SG_SIZE; // 32
+    constexpr int TM      = MOE_PREFILL_TM;
     constexpr int BLKS_PER_EXP = D_FF_EXP / 32; // 16
     constexpr size_t GATE_ROW_BYTES = (D_MODEL / 256) * 136;
 
@@ -5727,7 +5667,6 @@ inline void moe_tile_gate_up_swiglu_q8_impl(
     }
 }
 
-template <int TM = MOE_PREFILL_TM>
 inline void launch_moe_batch_gate_up_swiglu_q8(
         sycl::queue & q,
         const PrefillBucketTile * tiles,
@@ -5739,6 +5678,7 @@ inline void launch_moe_batch_gate_up_swiglu_q8(
     constexpr int MOE_WG      = 512;
     constexpr int MOE_SGS     = MOE_WG / SG_SIZE; // 32
     constexpr int WGS_PER_EXP = D_FF_EXP / MOE_SGS; // 16
+    constexpr int TM          = MOE_PREFILL_TM;
 
     q.submit([&](sycl::handler & h) {
         sycl::local_accessor<BlockQ8_1, 1> slm_x(sycl::range<1>(TM * 8), h);
@@ -5751,14 +5691,13 @@ inline void launch_moe_batch_gate_up_swiglu_q8(
                 const PrefillBucketTile tile = tiles[tile_id];
                 auto slm_x_ptr   = slm_x.template get_multi_ptr<sycl::access::decorated::no>().get();
                 auto slm_hid_ptr = slm_hid.template get_multi_ptr<sycl::access::decorated::no>().get();
-                moe_tile_gate_up_swiglu_q8_impl<TM>(
+                moe_tile_gate_up_swiglu_q8_impl(
                     item, tile.exp_ptr, tile.offset, tile.count,
                     tok_list, hc_mixed_q8, slm_x_ptr, slm_hid_ptr, hid_q8_all);
             });
     });
 }
 
-template <int TM = MOE_PREFILL_TM>
 inline void launch_moe_single_exp_gate_up_swiglu_q8(
         sycl::queue & q,
         const uint8_t * exp_ptr,
@@ -5771,6 +5710,7 @@ inline void launch_moe_single_exp_gate_up_swiglu_q8(
     constexpr int MOE_WG      = 512;
     constexpr int MOE_SGS     = MOE_WG / SG_SIZE; // 32
     constexpr int WGS_PER_EXP = D_FF_EXP / MOE_SGS; // 16
+    constexpr int TM          = MOE_PREFILL_TM;
     const int32_t n_tiles = (total_m + TM - 1) / TM;
 
     q.submit([&](sycl::handler & h) {
@@ -5785,14 +5725,13 @@ inline void launch_moe_single_exp_gate_up_swiglu_q8(
                 const int32_t cnt = sycl::min(TM, total_m - tile_id * TM);
                 auto slm_x_ptr   = slm_x.template get_multi_ptr<sycl::access::decorated::no>().get();
                 auto slm_hid_ptr = slm_hid.template get_multi_ptr<sycl::access::decorated::no>().get();
-                moe_tile_gate_up_swiglu_q8_impl<TM>(
+                moe_tile_gate_up_swiglu_q8_impl(
                     item, exp_ptr, off, cnt,
                     tok_list, hc_mixed_q8, slm_x_ptr, slm_hid_ptr, hid_q8_all);
             });
     });
 }
 
-template <int TM = MOE_PREFILL_TM>
 inline void moe_tile_down_scatter_q8_impl(
         sycl::nd_item<2> item,
         const uint8_t * exp_ptr,
@@ -5808,6 +5747,7 @@ inline void moe_tile_down_scatter_q8_impl(
     constexpr int DOWN_WG      = 256;
     constexpr int DOWN_SGS     = DOWN_WG / SG_SIZE; // 16
     constexpr int BLKS_PER_EXP = D_FF_EXP / 32;     // 16
+    constexpr int TM           = MOE_PREFILL_TM;
     constexpr size_t DOWN_ROW_BYTES = (D_FF_EXP / 256) * 144;
 
     auto sg = item.get_sub_group();
@@ -5877,7 +5817,6 @@ inline void moe_tile_down_scatter_q8_impl(
     }
 }
 
-template <int TM = MOE_PREFILL_TM>
 inline void launch_moe_batch_down_scatter_q8(
         sycl::queue & q,
         const PrefillBucketTile * tiles,
@@ -5891,6 +5830,7 @@ inline void launch_moe_batch_down_scatter_q8(
     constexpr int DOWN_SGS     = DOWN_WG / SG_SIZE; // 16
     constexpr int WGS_PER_EXP  = D_MODEL / DOWN_SGS; // 128
     constexpr int BLKS_PER_EXP = D_FF_EXP / 32; // 16
+    constexpr int TM           = MOE_PREFILL_TM;
 
     q.submit([&](sycl::handler & h) {
         sycl::local_accessor<BlockQ8_1, 1> slm_hid(sycl::range<1>(TM * BLKS_PER_EXP), h);
@@ -5905,14 +5845,13 @@ inline void launch_moe_batch_down_scatter_q8(
                 auto slm_hid_ptr  = slm_hid.template get_multi_ptr<sycl::access::decorated::no>().get();
                 auto slm_tok_ptr  = slm_tok.template get_multi_ptr<sycl::access::decorated::no>().get();
                 auto slm_slot_ptr = slm_slot.template get_multi_ptr<sycl::access::decorated::no>().get();
-                moe_tile_down_scatter_q8_impl<TM>(
+                moe_tile_down_scatter_q8_impl(
                     item, tile.exp_ptr, tile.offset, tile.count,
                     tok_list, slot_list, hid_q8_all, slm_hid_ptr, slm_tok_ptr, slm_slot_ptr, tok_exp);
             });
     });
 }
 
-template <int TM = MOE_PREFILL_TM>
 inline void launch_moe_single_exp_down_scatter_q8(
         sycl::queue & q,
         const uint8_t * exp_ptr,
@@ -5927,6 +5866,7 @@ inline void launch_moe_single_exp_down_scatter_q8(
     constexpr int DOWN_SGS     = DOWN_WG / SG_SIZE; // 16
     constexpr int WGS_PER_EXP  = D_MODEL / DOWN_SGS; // 128
     constexpr int BLKS_PER_EXP = D_FF_EXP / 32; // 16
+    constexpr int TM           = MOE_PREFILL_TM;
     const int32_t n_tiles = (total_m + TM - 1) / TM;
 
     q.submit([&](sycl::handler & h) {
@@ -5943,7 +5883,7 @@ inline void launch_moe_single_exp_down_scatter_q8(
                 auto slm_hid_ptr  = slm_hid.template get_multi_ptr<sycl::access::decorated::no>().get();
                 auto slm_tok_ptr  = slm_tok.template get_multi_ptr<sycl::access::decorated::no>().get();
                 auto slm_slot_ptr = slm_slot.template get_multi_ptr<sycl::access::decorated::no>().get();
-                moe_tile_down_scatter_q8_impl<TM>(
+                moe_tile_down_scatter_q8_impl(
                     item, exp_ptr, off, cnt,
                     tok_list, slot_list, hid_q8_all, slm_hid_ptr, slm_tok_ptr, slm_slot_ptr, tok_exp);
             });

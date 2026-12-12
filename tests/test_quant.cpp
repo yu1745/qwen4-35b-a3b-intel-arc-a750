@@ -118,6 +118,20 @@ int main(int argc, char ** argv) {
     for (float & v : x) v = dist(rng);
 
     bool all_ok = true;
+    {
+        bool exact = true;
+        for (int first = 0; first < 256; ++first) {
+            float input[256]{};
+            input[first] = (first % 2) ? 127.0f : -127.0f;
+            if (first < 255) input[255] = -input[first];
+            BlockQ8_K block{};
+            quantize_row_q8_K(input, &block, 256);
+            exact &= block.d == -input[first] / 127.0f && block.qs[first] == -127;
+            if (first < 255) exact &= block.qs[255] == 127;
+        }
+        std::printf("Q8_K first signed peak at every block offset %s\n", exact ? "OK" : "FAIL");
+        all_ok &= exact;
+    }
     all_ok &= verify_tensor(w.layers[0].hc_attn_norm,        0, x, 1e-6f, 1e-4f); // F32
     all_ok &= verify_tensor(w.layers[1].ple_conv1d,          7, x, 1e-6f, 1e-4f); // F16
     all_ok &= verify_tensor(w.layers[1].ple_key,            13, x, 1e-6f, 1e-3f); // BF16

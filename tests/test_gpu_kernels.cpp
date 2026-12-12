@@ -2,18 +2,25 @@
 #include "gguf_loader.hpp"
 #include "gpu_kernels.hpp"
 #include "gpu_mtp_draft.hpp"
+#include "output_t2_xmx.hpp"
 #include "moe_hit_fast.hpp"
-#include "qsa_sparse_gpu.hpp"
 #include "moe_prefill_gpu.hpp"
+#include "qsa_sparse_gpu.hpp"
 #include "hcfast.hpp"
+#include "hcnext.hpp"
 #include "qsa_verify_t2.hpp"
 #include "quant.hpp"
 #include "runtime_env.hpp"
 #include "state.hpp"
+#ifdef QWEN4_ZE_COPY
+#include "expert_copy.hpp"
+#endif
 
 #include <sycl/sycl.hpp>
+#include <sycl/ext/oneapi/experimental/graph.hpp>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -24,6 +31,7 @@
 #include <omp.h>
 #include <algorithm>
 #include <random>
+#include <thread>
 #include <vector>
 
 using namespace qwen4;
@@ -124,6 +132,81 @@ int main(int argc, char ** argv) {
 
     bool all_ok = true;
     {
+        namespace graph = sycl::ext::oneapi::experimental;
+        constexpr size_t bytes = 2 * (gpu::CTRL_PKG_HDR_BYTES + D_MODEL * sizeof(float));
+        auto * device = sycl::malloc_device<uint8_t>(bytes, q);
+        auto * package = sycl::malloc_host<uint8_t>(bytes, q);
+        auto * flags = sycl::malloc_host<uint32_t>(64, q);
+        std::vector<uint8_t> expected(bytes);
+        bool visible = true;
+        {
+            graph::command_graph<graph::graph_state::modifiable> recording(q.get_context(), dev);
+            recording.begin_recording(q);
+            q.memcpy(package, device, bytes);
+            gpu::launch_host_flag_set(q, flags);
+            gpu::launch_host_flag_wait(q, flags + 16, 700000, flags + 32, flags + 48);
+            recording.end_recording(q);
+            auto replay = recording.finalize();
+            for (int pass = 0; pass < 3; ++pass) {
+                for (size_t index = 0; index < bytes; ++index) expected[index] = (index * 17 + pass * 53 + 1) % 251;
+                q.memcpy(device, expected.data(), bytes).wait_and_throw();
+                std::fill_n(flags, 64, 0u);
+                std::memset(package, 0, bytes);
+                bool matched = false;
+                std::jthread consumer([&] {
+                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                    while (!std::atomic_ref(flags[0]).load(std::memory_order_acquire)) {
+                        if (std::chrono::steady_clock::now() >= deadline) return;
+                        _mm_pause();
+                    }
+                    matched = std::memcmp(package, expected.data(), bytes) == 0;
+                    std::atomic_ref(flags[16]).store(1u, std::memory_order_release);
+                });
+                q.ext_oneapi_graph(replay).wait_and_throw();
+                consumer.join();
+                visible &= matched && flags[48] == 0;
+            }
+        }
+        std::printf("  [%s] Routing package visible to CPU before graph completion\n", visible ? "PASS" : "FAIL");
+        all_ok &= visible;
+        sycl::free(flags, q);
+        sycl::free(package, q);
+        sycl::free(device, q);
+    }
+#ifdef QWEN4_ZE_COPY
+    {
+        gpu::ExpertCopyQueue copies;
+        constexpr int buffers = 4;
+        constexpr size_t bytes = EXP_GATE_BYTES + EXP_UP_BYTES + EXP_DOWN_BYTES;
+        if (copies.init(q.get_context(), dev, buffers)) {
+            auto * source = sycl::malloc_host<uint8_t>(buffers * bytes, q);
+            auto * destination = sycl::malloc_device<uint8_t>(buffers * bytes, q);
+            std::vector<uint8_t> result(buffers * bytes);
+            bool exact = true;
+            for (size_t piece : {16384u, 12288u, 32768u}) {
+                for (size_t index = 0; index < result.size(); ++index) {
+                    source[index] = static_cast<uint8_t>((index * 37 + index / 4096 + piece / 1024) % 251);
+                }
+                for (int slot = 0; slot < buffers; ++slot) {
+                    copies.submit(slot, destination + slot * bytes, source + slot * bytes, bytes, piece);
+                }
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                for (int slot = buffers - 1; slot >= 0; --slot) {
+                    while (!copies.complete(slot)) {
+                        if (std::chrono::steady_clock::now() > deadline) throw std::runtime_error("expert copy timeout");
+                    }
+                }
+                q.memcpy(result.data(), destination, result.size()).wait_and_throw();
+                exact &= std::memcmp(result.data(), source, result.size()) == 0;
+            }
+            std::printf("  [%s] Level Zero expert copy, fence reuse and partial final pieces\n", exact ? "PASS" : "FAIL");
+            all_ok &= exact;
+            sycl::free(destination, q);
+            sycl::free(source, q);
+        }
+    }
+#endif
+    {
         constexpr size_t cases = 1u << 16;
         auto * decoded = sycl::malloc_shared<sycl::uint2>(cases, q);
         auto packed_word = [](uint32_t i) { return i | ((i * 0x9e37u) << 16); };
@@ -143,6 +226,42 @@ int main(int argc, char ** argv) {
         std::printf("  [%s] IQ4_XS low/high bytes for 65536 packed words\n", ok ? "PASS" : "FAIL");
         all_ok &= ok;
         sycl::free(decoded, q);
+    }
+    {
+        constexpr int chunks = 7, count = 28735;
+        auto * logits = sycl::malloc_shared<float>(2 * count, q);
+        auto * winners = sycl::malloc_shared<gpu::TopKEntry>(2 * chunks * 5, q);
+        std::array<gpu::TopKEntry, 2 * chunks * 5> expected;
+        expected.fill({INT32_MAX, -3.4e38f});
+        for (int row = 0; row < 2; ++row) {
+            for (int chunk = 0; chunk < chunks; ++chunk) {
+                const int begin = chunk * count / chunks;
+                auto * best = expected.data() + (row * chunks + chunk) * 5;
+                for (int token = begin; token < (chunk + 1) * count / chunks; ++token) {
+                    const int offset = token - begin;
+                    float value = static_cast<float>((offset * 13 + row) % 17);
+                    if (chunk == 0) value = NAN;
+                    if (chunk == 1) value = offset % 2 ? 0.0f : -0.0f;
+                    if (chunk == 2) value = offset % 256 == 0 ? INFINITY : -INFINITY;
+                    if (chunk == 3 && offset >= 3) value = NAN;
+                    logits[row * count + token] = value;
+                    gpu::TopKEntry entry{token, value};
+                    for (int rank = 0; rank < 5; ++rank) {
+                        if (gpu::topk_better(entry, best[rank])) std::swap(entry, best[rank]);
+                    }
+                }
+            }
+        }
+        gpu::launch_topk5_f32_t2(q, logits, count, winners, chunks);
+        q.wait_and_throw();
+        bool ok = std::memcmp(winners, expected.data(), sizeof(expected)) == 0;
+        gpu::launch_topk5_f32(q, logits + count, count, winners, chunks);
+        q.wait_and_throw();
+        ok &= std::memcmp(winners, expected.data() + chunks * 5, chunks * 5 * sizeof(*winners)) == 0;
+        std::printf("  [%s] Top-5 across uneven chunks, ties, signed zeros and NaNs\n", ok ? "PASS" : "FAIL");
+        all_ok &= ok;
+        sycl::free(winners, q);
+        sycl::free(logits, q);
     }
     {
         constexpr int chunks = gpu::mtp::ARGMAX_CHUNKS;
@@ -172,18 +291,18 @@ int main(int argc, char ** argv) {
     {
         // A token with all of its experts on the GPU can finish before the host
         // publishes. If only row 1 misses, it must still report a host timeout.
-        auto * plan = sycl::malloc_shared<gpu::DeviceHitPlan>(2, q);
-        auto * res = sycl::malloc_shared<float>(2 * HC_DIM, q);
+        auto * plan = sycl::malloc_shared<gpu::DeviceHitPlan>(4, q);
+        auto * res = sycl::malloc_shared<float>(4 * HC_DIM, q);
         auto * norm = sycl::malloc_shared<float>(HC_DIM, q);
-        auto * block = sycl::malloc_shared<float>(2 * D_MODEL, q);
-        auto * extra = sycl::malloc_host<float>(2 * D_MODEL, q);
-        auto * inject = sycl::malloc_shared<float>(2 * HC_MULT, q);
-        auto * xn = sycl::malloc_device<float>(2 * HC_DIM, q);
+        auto * block = sycl::malloc_shared<float>(4 * D_MODEL, q);
+        auto * extra = sycl::malloc_host<float>(4 * D_MODEL, q);
+        auto * inject = sycl::malloc_shared<float>(4 * HC_MULT, q);
+        auto * xn = sycl::malloc_device<float>(4 * HC_DIM, q);
         auto * flags = sycl::malloc_host<uint32_t>(48, q);
         std::fill_n(norm, HC_DIM, 1.0f);
-        std::fill_n(block, 2 * D_MODEL, 1.0f);
-        std::fill_n(extra, 2 * D_MODEL, 4.0f);
-        std::fill_n(inject, 2 * HC_MULT, 0.0f);
+        std::fill_n(block, 4 * D_MODEL, 1.0f);
+        std::fill_n(extra, 4 * D_MODEL, 4.0f);
+        std::fill_n(inject, 4 * HC_MULT, 0.0f);
         const struct { int misses[2]; uint32_t flag; bool timeout; } cases[] = {
             {{0, 0}, 0, false}, {{1, 0}, 0x82, false}, {{0, 1}, 0x84, false},
             {{1, 1}, 0x86, false}, {{0, 1}, 0, true}
@@ -208,6 +327,27 @@ int main(int argc, char ** argv) {
         }
         std::printf("  [%s] HC two-token CPU expert waits and timeout reporting\n", ok ? "PASS" : "FAIL");
         all_ok &= ok;
+        bool wide_ok = true;
+        for (int mask = 0; mask < 16; ++mask) {
+            std::fill_n(res, 4 * HC_DIM, 0.0f);
+            std::fill_n(flags, 48, 0u);
+            const bool timeout = mask == 8;
+            if (!timeout) flags[0] = 0x80u | (mask << 1);
+            for (int row = 0; row < 4; ++row) plan[row].miss_count = (mask >> row) & 1;
+            gpu::hcfast::launch_hc_combine_rmsnorm_f32_batch<4>(
+                q, res, block, extra, inject, norm, xn, flags, 8, flags + 16, flags + 32, plan);
+            q.wait_and_throw();
+            for (int row = 0; row < 4; ++row) {
+                const bool missing = (mask >> row) & 1;
+                wide_ok &= (flags[16 + row] != 0) == missing;
+                wide_ok &= (flags[32 + row] != 0) == (timeout && missing);
+                const float expected = missing && !timeout ? 5.0f : 1.0f;
+                wide_ok &= std::all_of(res + row * HC_DIM, res + (row + 1) * HC_DIM,
+                                       [=](float value) { return value == expected; });
+            }
+        }
+        std::printf("  [%s] HC four-token CPU expert waits and timeout reporting\n", wide_ok ? "PASS" : "FAIL");
+        all_ok &= wide_ok;
         sycl::free(plan, q); sycl::free(res, q); sycl::free(norm, q); sycl::free(block, q);
         sycl::free(extra, q); sycl::free(inject, q); sycl::free(xn, q); sycl::free(flags, q);
     }
@@ -261,6 +401,24 @@ int main(int argc, char ** argv) {
         }
         q.memcpy(d_w, upload_ptr, gpu_bytes).wait_and_throw();
 
+        if (mt.type == GGMLType::BF16 && mt.n_out == IDX_HEADS * IDX_DIM) {
+            std::vector<float> input(2 * mt.n_in);
+            fill_pattern(input, 0x31a7u);
+            auto * keys = sycl::malloc_device<uint8_t>(b3.indexer_k_proj.nbytes, q);
+            q.memcpy(keys, b3.indexer_k_proj.data, b3.indexer_k_proj.nbytes);
+            q.memcpy(d_x, input.data(), input.size() * sizeof(float));
+            std::vector<float> separate(2 * (mt.n_out + IDX_DIM)), combined(separate.size());
+            gpu::fast::launch_matmul_bf16_t2_fast(q, d_w, mt.n_in, mt.n_out, d_x, d_y);
+            gpu::fast::launch_matmul_bf16_t2_fast(q, keys, mt.n_in, IDX_DIM, d_x, d_y + 2 * mt.n_out);
+            q.memcpy(separate.data(), d_y, separate.size() * sizeof(float));
+            q.memset(d_y, 0, separate.size() * sizeof(float));
+            gpu::fast::launch_matmul_bf16_t2_fast(q, keys, mt.n_in, IDX_DIM, d_x, d_y + 2 * mt.n_out, d_w, mt.n_out, d_y);
+            q.memcpy(combined.data(), d_y, combined.size() * sizeof(float)).wait_and_throw();
+            const bool exact = combined == separate;
+            std::printf("  [%s] Joint BF16 indexer projections\n", exact ? "PASS" : "FAIL");
+            all_ok &= exact;
+            sycl::free(keys, q);
+        }
         for (int32_t nt : {1, 5}) {
             std::vector<float> hx(static_cast<size_t>(nt) * mt.n_in);
             fill_pattern(hx, 0x1234u + nt, 0.25f);
@@ -689,6 +847,98 @@ int main(int argc, char ** argv) {
             q.memcpy(hq8.data(),  d_q8,  hq8.size() * sizeof(float));
             q.wait_and_throw();
             all_ok &= check_pass(label, compare_f32(href.data(), hq8.data(), n_out), cos_min, 0.05);
+            if (wt == GGMLType::Q6_K && n_out == VOCAB_SIZE && n_in == D_MODEL) {
+                constexpr int buckets = gpu::mtp::MTP_BUCKETS;
+                constexpr int keep = gpu::mtp::MTP_KEEP;
+                auto * partials = sycl::malloc_device<float>(4 * VOCAB_SIZE, q);
+                auto * candidates = sycl::malloc_shared<int32_t>(buckets * keep, q);
+                gpu::fast::launch_matmul_q8_1_t1_fast<GGMLType::Q6_K>(q, d_w, n_in, n_out, d_xq, d_ref);
+                gpu::mtp::launch_mtp_head_half<false>(q, d_w, d_xq, d_q8, partials, nullptr);
+                gpu::mtp::launch_mtp_select_candidates(q, d_q8, candidates);
+                gpu::mtp::launch_mtp_head_half<true>(q, d_w, d_xq, d_q8, partials, candidates);
+                q.memcpy(href.data(), d_ref, n_out * sizeof(float));
+                q.memcpy(hq8.data(), d_q8, n_out * sizeof(float)).wait_and_throw();
+                bool ok = true;
+                for (int bucket = 0; bucket < buckets; ++bucket) {
+                    int count = 0;
+                    for (int token = bucket; token < n_out; token += buckets) {
+                        if (hq8[token] == -INFINITY) continue;
+                        ok &= hq8[token] == href[token];
+                        ++count;
+                    }
+                    ok &= count == keep;
+                }
+                q.memset(d_q8, 0, n_out * sizeof(float));
+                gpu::mtp::launch_mtp_select_candidates(q, d_q8, candidates);
+                q.wait_and_throw();
+                for (int bucket = 0; bucket < buckets; ++bucket) {
+                    for (int rank = 0; rank < keep; ++rank) {
+                        ok &= candidates[bucket * keep + rank] == bucket + rank * buckets;
+                    }
+                }
+                std::printf("  [%s] MTP candidate logits and tie order\n", ok ? "PASS" : "FAIL");
+                all_ok &= ok;
+                constexpr int words = gpu::mtp::SIGN_WORDS;
+                constexpr int sign_buckets = VOCAB_SIZE / gpu::mtp::SIGN_GROUP;
+                auto * signs = sycl::malloc_device<uint32_t>(n_out * words, q);
+                auto * scales = sycl::malloc_device<float>(n_out, q);
+                gpu::mtp::launch_mtp_pack_signs(q, d_w, signs, scales);
+                gpu::mtp::launch_mtp_sign_scores(q, signs, scales, d_xq, d_q8);
+                std::vector<float> approximate(n_out);
+                std::array<gpu::BlockQ8_1, words> input;
+                q.memcpy(input.data(), d_xq, sizeof(input));
+                q.memcpy(approximate.data(), d_q8, n_out * sizeof(float)).wait_and_throw();
+                ok = true;
+                for (int token : {0, 1, 299, 40937, VOCAB_SIZE - 1}) {
+                    std::array<float, D_MODEL> row;
+                    dequantize_row(wt, w_src + size_t(token) * (D_MODEL / 256) * sizeof(BlockQ6_K), row.data(), D_MODEL);
+                    double magnitude = 0.0, dot = 0.0;
+                    for (int col = 0; col < D_MODEL; ++col) {
+                        const auto & block = input[col / 32];
+                        const auto code = reinterpret_cast<const int8_t *>(block.qs)[col % 32];
+                        magnitude += std::abs(row[col]);
+                        dot += (row[col] >= 0 ? code : -code) * block.d;
+                    }
+                    const double expected = dot * magnitude / D_MODEL;
+                    ok &= std::abs(approximate[token] - expected) < 1e-4 * (1.0 + std::abs(expected));
+                }
+                gpu::mtp::launch_mtp_select_candidates<gpu::mtp::SIGN_GROUP>(q, d_q8, candidates);
+                gpu::mtp::launch_mtp_rescore(q, d_w, d_xq, d_q8, candidates);
+                q.memcpy(hq8.data(), d_q8, n_out * sizeof(float)).wait_and_throw();
+                for (int bucket = 0; bucket < sign_buckets; ++bucket) {
+                    int count = 0;
+                    for (int token = bucket; token < n_out; token += sign_buckets) {
+                        if (hq8[token] == -INFINITY) continue;
+                        ok &= hq8[token] == href[token];
+                        ++count;
+                    }
+                    ok &= count == keep;
+                    for (int rank = 0; rank < keep; ++rank) {
+                        int best = bucket;
+                        for (int token = bucket + sign_buckets; token < n_out; token += sign_buckets) {
+                            if (approximate[token] > approximate[best]) best = token;
+                        }
+                        ok &= best == candidates[bucket * keep + rank];
+                        approximate[best] = -INFINITY;
+                    }
+                }
+                std::fill(approximate.begin(), approximate.end(), -INFINITY);
+                approximate.front() = NAN;
+                q.memcpy(d_q8, approximate.data(), n_out * sizeof(float));
+                gpu::mtp::launch_mtp_select_candidates<gpu::mtp::SIGN_GROUP>(q, d_q8, candidates);
+                q.wait_and_throw();
+                for (int bucket = 0; bucket < sign_buckets; ++bucket) {
+                    for (int rank = 0; rank < keep; ++rank) {
+                        ok &= candidates[bucket * keep + rank] == bucket + rank * sign_buckets;
+                    }
+                }
+                std::printf("  [%s] MTP sign scores, candidate selection, Q6 logits and ties\n", ok ? "PASS" : "FAIL");
+                all_ok &= ok;
+                sycl::free(signs, q);
+                sycl::free(scales, q);
+                sycl::free(candidates, q);
+                sycl::free(partials, q);
+            }
             sycl::free(d_w, q); sycl::free(d_x, q); sycl::free(d_xq, q); sycl::free(d_ref, q); sycl::free(d_q8, q);
         };
 
@@ -698,6 +948,50 @@ int main(int argc, char ** argv) {
         test_dp4a_gemv("DP4A IQ4_XS exp_gate (2048->512)",   b0.ffn_gate_exps.expert_ptr(0, EXP_GATE_BYTES), GGMLType::IQ4_XS, D_MODEL, D_FF_EXP,          0.999);
         test_dp4a_gemv("DP4A Q6_K  hc_up (256->8192)",       b0.hc_attn_up.data,                        GGMLType::Q6_K,   HC_LOW_RANK, HC_DIM,            0.999);
         test_dp4a_gemv("DP4A Q6_K  lm_head (2048->248320)",  weights.output.data,                       GGMLType::Q6_K,   D_MODEL,     VOCAB_SIZE,        0.999);
+
+        if (auto found = weights.by_name.find("blk.40.nextn.eh_proj.weight"); found != weights.by_name.end()) {
+            constexpr int width = 2 * D_MODEL, rows = 2 * HC_MULT, blocks = width / 32;
+            const auto & projection = found->second;
+            if (projection.type != GGMLType::Q5_K || projection.ne[0] != width || projection.ne[1] != D_MODEL) return 1;
+            std::vector<float> inputs(3 * (D_MODEL + HC_DIM)), paired(rows * D_MODEL), singles(paired.size()), reference(paired.size());
+            fill_pattern(inputs, 0x8e11u, 0.4f);
+            auto * matrix = sycl::malloc_device<uint8_t>(projection.nbytes, q);
+            auto * embeddings = sycl::malloc_device<float>(inputs.size(), q);
+            auto * residuals = embeddings + 2 * D_MODEL;
+            auto * enorm = residuals + 2 * HC_DIM;
+            auto * hnorm = enorm + D_MODEL;
+            auto * normalized = sycl::malloc_device<float>(rows * width, q);
+            auto * activations = sycl::malloc_device<gpu::BlockQ8_1>(rows * blocks, q);
+            auto * result = sycl::malloc_device<float>(paired.size(), q);
+            q.memcpy(matrix, projection.data, projection.nbytes);
+            q.memcpy(embeddings, inputs.data(), inputs.size() * sizeof(float));
+            gpu::mtp::launch_mtp_prepare_eh_q8(q, embeddings, residuals, enorm, hnorm, activations, 2);
+            gpu::mtp::launch_mtp_eh_proj_q5_k_q8_batch<rows>(q, matrix, activations, result);
+            q.memcpy(paired.data(), result, paired.size() * sizeof(float));
+            gpu::mtp::launch_mtp_rmsnorm_row(q, embeddings, enorm, 2);
+            gpu::mtp::launch_mtp_eh_input(q, embeddings, residuals, hnorm, normalized, 2);
+            gpu::launch_quantize_q8_1_batch(q, normalized, width, activations, width, rows);
+            for (int offset : {0, HC_MULT}) {
+                gpu::mtp::launch_mtp_eh_proj_q5_k_q8_batch<HC_MULT>(
+                    q, matrix, activations + offset * blocks, result + offset * D_MODEL);
+            }
+            q.memcpy(singles.data(), result, singles.size() * sizeof(float));
+            for (int stream = 0; stream < rows; ++stream) {
+                gpu::launch_matmul_q8_1_t1<GGMLType::Q5_K>(
+                    q, matrix, width, D_MODEL, activations + stream * blocks, result + stream * D_MODEL);
+            }
+            q.memcpy(reference.data(), result, reference.size() * sizeof(float)).wait_and_throw();
+            all_ok &= check_pass("MTP shared embedding vs independent rows",
+                                 compare_f32(reference.data(), paired.data(), paired.size()));
+            const bool exact = std::memcmp(singles.data(), paired.data(), paired.size() * sizeof(float)) == 0;
+            std::printf("  [%s] MTP paired and single embedding projections\n", exact ? "PASS" : "FAIL");
+            all_ok &= exact;
+            sycl::free(result, q);
+            sycl::free(activations, q);
+            sycl::free(normalized, q);
+            sycl::free(embeddings, q);
+            sycl::free(matrix, q);
+        }
 
         // Verify Fused DP4A HC step (combine+norm+Q8 + down_silu_inject_q8 + up_stream_mix_q8)
         {
@@ -1054,11 +1348,11 @@ int main(int argc, char ** argv) {
             std::vector<float> hx(D_MODEL);
             for (int i = 0; i < D_MODEL; ++i) hx[i] = std::sin(i * 0.19f) * 0.8f;
             float * d_x = sycl::malloc_device<float>(D_MODEL, q);
-            gpu::BlockQ8_1 * d_xq = sycl::malloc_device<gpu::BlockQ8_1>(D_MODEL / 32, q);
-            float * d_qr = sycl::malloc_device<float>(SSM_QKV_GATE_ROWS, q);
-            float * d_qf = sycl::malloc_device<float>(SSM_QKV_GATE_ROWS, q);
-            float * d_br = sycl::malloc_device<float>(2 * SSM_DT_RANK, q);
-            float * d_bf = sycl::malloc_device<float>(2 * SSM_DT_RANK, q);
+            gpu::BlockQ8_1 * d_xq = sycl::malloc_device<gpu::BlockQ8_1>(4 * D_MODEL / 32, q);
+            float * d_qr = sycl::malloc_device<float>(4 * SSM_QKV_GATE_ROWS, q);
+            float * d_qf = sycl::malloc_device<float>(4 * SSM_QKV_GATE_ROWS, q);
+            float * d_br = sycl::malloc_device<float>(8 * SSM_DT_RANK, q);
+            float * d_bf = sycl::malloc_device<float>(8 * SSM_DT_RANK, q);
             q.memcpy(d_x, hx.data(), hx.size() * sizeof(float));
             gpu::launch_quantize_q8_1_t1(q, d_x, d_xq, D_MODEL);
             gpu::launch_matmul(q, GGMLType::Q5_K, d_qw, D_MODEL, SSM_QKV_GATE_ROWS, d_x, D_MODEL, d_qr, SSM_QKV_GATE_ROWS, 1);
@@ -1073,8 +1367,114 @@ int main(int argc, char ** argv) {
             q.wait_and_throw();
             all_ok &= check_pass("Stage 2E GDN qkvz (Q5_K 2-row)", compare_f32(qr.data(), qf.data(), SSM_QKV_GATE_ROWS), 0.999, 0.05);
             all_ok &= check_pass("Stage 2E GDN ba (Q8_0 fused)",    compare_f32(br.data(), bf.data(), 2 * SSM_DT_RANK),   0.999, 0.05);
+            for (int col = 0; col < D_MODEL; ++col) hx[col] = std::cos(col * 0.17f);
+            q.memcpy(d_x, hx.data(), hx.size() * sizeof(float));
+            gpu::launch_quantize_q8_1_t1(q, d_x, d_xq + D_MODEL / 32, D_MODEL);
+            gpu::fast::launch_gdn_qkvz_ba_q8_t2_fast(q, d_qw, d_bw, d_xq, d_qr, d_br);
+            gpu::fast::launch_gdn_q5_layout(q, d_qw, true);
+            gpu::fast::launch_gdn_qkvz_ba_q8_t2_fast<true>(q, d_qw, d_bw, d_xq, d_qf, d_bf);
+            gpu::fast::launch_gdn_q5_layout(q, d_qw, false);
+            std::vector<uint8_t> restored(qb);
+            qr.resize(2 * SSM_QKV_GATE_ROWS);
+            qf.resize(qr.size());
+            br.resize(4 * SSM_DT_RANK);
+            bf.resize(br.size());
+            q.memcpy(restored.data(), d_qw, qb);
+            q.memcpy(qr.data(), d_qr, qr.size() * sizeof(float));
+            q.memcpy(qf.data(), d_qf, qf.size() * sizeof(float));
+            q.memcpy(br.data(), d_br, br.size() * sizeof(float));
+            q.memcpy(bf.data(), d_bf, bf.size() * sizeof(float));
+            q.wait_and_throw();
+            const bool exact = std::memcmp(qr.data(), qf.data(), qr.size() * sizeof(float)) == 0 &&
+                               std::memcmp(br.data(), bf.data(), br.size() * sizeof(float)) == 0 &&
+                               std::memcmp(restored.data(), b0.attn_qkv_gate.data, qb) == 0;
+            std::printf("[%s] GDN packed T=2 projections and Q5_K round trip\n", exact ? "PASS" : "FAIL");
+            all_ok &= exact;
+            for (int row = 2; row < 4; ++row) {
+                for (int col = 0; col < D_MODEL; ++col) hx[col] = std::sin(col * 0.13f + row);
+                q.memcpy(d_x, hx.data(), hx.size() * sizeof(float)).wait_and_throw();
+                gpu::launch_quantize_q8_1_t1(q, d_x, d_xq + row * (D_MODEL / 32), D_MODEL);
+            }
+            gpu::fast::launch_gdn_qkvz_ba_q8_t2_fast(q, d_qw, d_bw, d_xq + 2 * D_MODEL / 32,
+                                                       d_qr + 2 * SSM_QKV_GATE_ROWS, d_br + 4 * SSM_DT_RANK);
+            gpu::fast::launch_gdn_q5_layout(q, d_qw, true);
+            gpu::fast::launch_gdn_qkvz_ba_q8_t2_fast<true, 4>(q, d_qw, d_bw, d_xq, d_qf, d_bf);
+            qr.resize(4 * SSM_QKV_GATE_ROWS);
+            qf.resize(qr.size());
+            br.resize(8 * SSM_DT_RANK);
+            bf.resize(br.size());
+            q.memcpy(qr.data(), d_qr, qr.size() * sizeof(float));
+            q.memcpy(qf.data(), d_qf, qf.size() * sizeof(float));
+            q.memcpy(br.data(), d_br, br.size() * sizeof(float));
+            q.memcpy(bf.data(), d_bf, bf.size() * sizeof(float)).wait_and_throw();
+            all_ok &= check_pass("GDN Q5_K T=4 vs two pairs", compare_f32(qr.data(), qf.data(), qr.size()), 0.999999, 1e-4);
+            all_ok &= check_pass("GDN beta/alpha T=4 vs two pairs", compare_f32(br.data(), bf.data(), br.size()), 0.999999, 1e-4);
             sycl::free(d_qw, q); sycl::free(d_bw, q); sycl::free(d_x, q); sycl::free(d_xq, q);
             sycl::free(d_qr, q); sycl::free(d_qf, q); sycl::free(d_br, q); sycl::free(d_bf, q);
+        }
+
+        {
+            auto check_projection = [&]<int Inputs, int Rows>(gpu::fast::PackedProjectionQ8<Inputs, Rows> projection,
+                                                             const auto &... tensors) {
+                constexpr int blocks = Inputs / 32;
+                constexpr size_t bytes = size_t(Rows) * blocks * 36;
+                std::vector<uint8_t> padded(bytes), restored(bytes);
+                std::vector<float> inputs(4 * Inputs), reference(4 * Rows), result(4 * Rows);
+                for (size_t index = 0; index < inputs.size(); ++index) inputs[index] = std::sin(index * 0.125f);
+                std::vector<gpu::BlockQ8_1> activations(4 * blocks);
+                gpu::quantize_row_q8_1_host(inputs.data(), activations.data(), inputs.size());
+                if ((tensors.nbytes + ...) != size_t(Rows) * blocks * 34) return false;
+                size_t offset = 0;
+                auto append = [&](const auto & tensor) {
+                    const size_t count = tensor.nbytes / 34;
+                    gpu::pack_q8_0_padded(tensor.data, padded.data() + offset, count);
+                    offset += count * 36;
+                };
+                (append(tensors), ...);
+                if (offset != bytes) return false;
+                auto * matrix = sycl::malloc_device<uint8_t>(bytes, q);
+                auto * input = sycl::malloc_device<gpu::BlockQ8_1>(4 * blocks, q);
+                auto * output = sycl::malloc_device<float>(result.size(), q);
+                q.memcpy(input, activations.data(), activations.size() * sizeof(gpu::BlockQ8_1));
+                q.memcpy(matrix, padded.data(), bytes);
+                gpu::fast::launch_matmul_q8_1_t2_fast<GGMLType::Q8_0>(q, matrix, Inputs, Rows, input, output);
+                gpu::fast::launch_matmul_q8_1_t2_fast<GGMLType::Q8_0>(q, matrix, Inputs, Rows,
+                                                                      input + 2 * blocks, output + 2 * Rows);
+                q.memcpy(reference.data(), output, reference.size() * sizeof(float));
+                projection.layout(q, matrix, true);
+                projection.project(q, matrix, input, output);
+                q.memcpy(result.data(), output, 2 * Rows * sizeof(float)).wait_and_throw();
+                const bool pair_ok = std::memcmp(result.data(), reference.data(), 2 * Rows * sizeof(float)) == 0;
+                projection.template project<4>(q, matrix, input, output);
+                q.memcpy(result.data(), output, result.size() * sizeof(float));
+                projection.layout(q, matrix, false);
+                q.memcpy(restored.data(), matrix, bytes).wait_and_throw();
+                if constexpr (Inputs == SSM_VAL_DIM && Rows == D_MODEL) {
+                    std::vector<float> xmx(2 * Rows);
+                    gpu::XmxOutputQ8::layout(q, matrix, true);
+                    gpu::XmxOutputQ8::project(q, matrix, input, output);
+                    q.memcpy(xmx.data(), output, xmx.size() * sizeof(float));
+                    gpu::XmxOutputQ8::layout(q, matrix, false);
+                    std::vector<uint8_t> roundtrip(bytes);
+                    q.memcpy(roundtrip.data(), matrix, bytes).wait_and_throw();
+                    const auto error = compare_f32(reference.data(), xmx.data(), xmx.size());
+                    const bool ok = roundtrip == padded && error.cos_sim > 0.999999 && error.max_abs < 1e-4;
+                    std::printf("[%s] XMX output T=2 and Q8_0 round trip cos=%.9f max_abs=%.3e\n",
+                                ok ? "PASS" : "FAIL", error.cos_sim, error.max_abs);
+                    all_ok &= ok;
+                }
+                sycl::free(output, q);
+                sycl::free(input, q);
+                sycl::free(matrix, q);
+                return pair_ok && restored == padded &&
+                       check_pass("Packed Q8_0 T=4 vs two pairs", compare_f32(reference.data(), result.data(), result.size()),
+                                  0.999999, 1e-4);
+            };
+            bool exact = check_projection(gpu::fast::PackedOutputQ8{}, b0.ssm_out);
+            exact &= check_projection(gpu::fast::PackedOutputQ8{}, b3.attn_output);
+            exact &= check_projection(gpu::fast::PackedQkvQ8{}, b3.attn_q, b3.attn_k, b3.attn_v);
+            std::printf("[%s] GDN and QSA packed T=2 projections and Q8_0 round trip\n", exact ? "PASS" : "FAIL");
+            all_ok &= exact;
         }
 
         // Stage 2E: DeltaNet fused 4-slot ring conv+recurrent (2 consecutive steps)
@@ -1271,10 +1671,17 @@ int main(int argc, char ** argv) {
             const size_t qkv_count = h_qf.size() + h_kr.size() + h_vr.size();
             const size_t pkg_bytes = h_qf.size() * sizeof(float) + 2 * h_kr.size() * sizeof(uint16_t);
             float * pair_qkv = sycl::malloc_device<float>(2 * qkv_count, q);
-            auto * pair_pkg = sycl::malloc_device<uint8_t>(2 * pkg_bytes, q);
+            auto * pair_pkg = sycl::malloc_shared<uint8_t>(2 * pkg_bytes, q);
             float * pair_keys = sycl::malloc_device<float>(2 * IDX_DIM, q);
             int32_t * pair_pos = sycl::malloc_device<int32_t>(2, q);
-            q.memset(pair_qkv, 0, 2 * qkv_count * sizeof(float));
+            constexpr int stage_rows = 2 * IDX_KPOOL;
+            const size_t kv_size = h_kr.size();
+            auto * step = sycl::malloc_shared<uint16_t>(4 * kv_size, q);
+            auto * stage = sycl::malloc_shared<uint16_t>(2 * (stage_rows + 1) * kv_size, q);
+            auto * values = stage + (stage_rows + 1) * kv_size;
+            std::vector<float> raw(2 * qkv_count);
+            fill_pattern(raw, 0x4ab1u);
+            q.memcpy(pair_qkv, raw.data(), raw.size() * sizeof(float));
             q.memcpy(pair_keys, h_ik.data(), IDX_DIM * sizeof(float));
             q.memcpy(pair_keys + IDX_DIM, h_tail.data(), IDX_DIM * sizeof(float));
             auto append_key = [&](int32_t pos, float * tail, uint16_t * pool) {
@@ -1289,9 +1696,11 @@ int main(int argc, char ** argv) {
                 q.memcpy(d_t2, h_tail.data(), h_tail.size() * sizeof(float));
                 q.memset(d_pkr, 0, PK_BLOCKS * IDX_DIM * sizeof(uint16_t));
                 q.memset(d_pk2, 0, PK_BLOCKS * IDX_DIM * sizeof(uint16_t));
+                q.memset(stage, 0xff, 2 * (stage_rows + 1) * kv_size * sizeof(uint16_t));
                 append_key(pos, d_tr, d_pkr);
                 gpu::launch_qsa_prep_pack_t2(q, pair_qkv, d_qn, d_kn, pair_pkg, nullptr,
-                                             pair_keys, d_iqn, d_ikn, d_t2, d_pk2, pair_pos);
+                                             pair_keys, d_iqn, d_ikn, d_t2, d_pk2, pair_pos,
+                                             step, stage, values, stage_rows);
                 const int32_t block_end = ((pos + 1) / IDX_KPOOL + 1) * IDX_KPOOL;
                 for (int32_t p = pos + 1; p < block_end; ++p) {
                     append_key(p, d_tr, d_pkr);
@@ -1300,11 +1709,21 @@ int main(int argc, char ** argv) {
                 std::vector<uint16_t> ref_pool(PK_BLOCKS * IDX_DIM), got_pool(ref_pool.size());
                 q.memcpy(ref_pool.data(), d_pkr, ref_pool.size() * sizeof(uint16_t));
                 q.memcpy(got_pool.data(), d_pk2, got_pool.size() * sizeof(uint16_t)).wait_and_throw();
-                const bool exact = got_pool == ref_pool;
-                std::printf("  QSA rejected pair at offset %d: pooled keys %s\n", offset, exact ? "PASS" : "FAIL");
+                bool exact = got_pool == ref_pool;
+                for (int row = 0; row < 2; ++row) {
+                    const auto * kv = reinterpret_cast<const uint16_t *>(pair_pkg + row * pkg_bytes + h_qf.size() * sizeof(float));
+                    exact &= !std::memcmp(step + row * 2 * kv_size, kv, 2 * kv_size * sizeof(uint16_t));
+                    for (size_t dim = 0; dim < kv_size; ++dim) {
+                        const size_t index = positions[row] * kv_size + dim;
+                        exact &= stage[index] == (positions[row] < stage_rows ? kv[dim] : 0xffffu);
+                        exact &= values[index] == (positions[row] < stage_rows ? kv[kv_size + dim] : 0xffffu);
+                    }
+                }
+                std::printf("  QSA rejected pair at offset %d: pooled keys and KV writes %s\n", offset, exact ? "PASS" : "FAIL");
                 all_ok &= exact;
             }
             sycl::free(pair_qkv, q); sycl::free(pair_pkg, q); sycl::free(pair_keys, q); sycl::free(pair_pos, q);
+            sycl::free(step, q); sycl::free(stage, q);
             sycl::free(d_qf, q); sycl::free(d_kr, q); sycl::free(d_vr, q); sycl::free(d_qn, q); sycl::free(d_kn, q);
             sycl::free(d_iqn, q); sycl::free(d_ikn, q); sycl::free(d_qr, q); sycl::free(d_q2, q);
             sycl::free(d_gr, q); sycl::free(d_g2, q); sycl::free(d_kfr, q); sycl::free(d_kf2, q);
@@ -1590,11 +2009,12 @@ int main(int argc, char ** argv) {
             sycl::free(d_q, q); sycl::free(d_g, q); sycl::free(d_k, q); sycl::free(d_v, q); sycl::free(d_o, q); sycl::free(d_oq8, q);
         }
 
-        // 4. Batched DP4A MoE Prefill (4 experts, m = {3, 8, 13, 21}) vs FP32 bucket reference
+        // 4. Batched MoE with partial tiles and a bucket spanning multiple XMX tiles.
         {
-            constexpr int32_t NT = 32;
+            constexpr int32_t NT = 128;
+            constexpr int32_t MAX_BUCKET = 77;
             const int32_t exps[4] = {3, 17, 64, 199};
-            const int32_t ms[4]   = {3, 8, 13, 21};
+            const int32_t ms[4]   = {1, 8, 33, MAX_BUCKET};
             std::vector<int32_t> h_toks, h_slots;
             std::vector<gpu::PrefillBucketTile> h_tiles;
             std::vector<float> hx(NT * D_MODEL);
@@ -1625,10 +2045,10 @@ int main(int argc, char ** argv) {
             gpu::BlockQ8_1 * d_hidq = sycl::malloc_device<gpu::BlockQ8_1>(tot_rows * (D_FF_EXP / 32), q);
             float * d_texp_ref = sycl::malloc_device<float>(NT * N_EXPERTS_USED * D_MODEL, q);
             float * d_texp_bat = sycl::malloc_device<float>(NT * N_EXPERTS_USED * D_MODEL, q);
-            float * d_xg = sycl::malloc_device<float>(25 * D_MODEL, q);
-            float * d_gg = sycl::malloc_device<float>(25 * D_FF_EXP, q);
-            float * d_ug = sycl::malloc_device<float>(25 * D_FF_EXP, q);
-            float * d_yg = sycl::malloc_device<float>(25 * D_MODEL, q);
+            float * d_xg = sycl::malloc_device<float>(MAX_BUCKET * D_MODEL, q);
+            float * d_gg = sycl::malloc_device<float>(MAX_BUCKET * D_FF_EXP, q);
+            float * d_ug = sycl::malloc_device<float>(MAX_BUCKET * D_FF_EXP, q);
+            float * d_yg = sycl::malloc_device<float>(MAX_BUCKET * D_MODEL, q);
 
             q.memcpy(d_x, hx.data(), hx.size() * sizeof(float));
             q.memcpy(d_tl, h_toks.data(), tot_rows * sizeof(int32_t));
@@ -1679,6 +2099,50 @@ int main(int argc, char ** argv) {
                 q.memcpy(p_te.data(), d_texp_pf, p_te.size() * sizeof(float)).wait_and_throw();
                 all_ok &= check_pass("Stage 3 MoE prefill row kernels [4 exps]", compare_f32(r_te.data(), p_te.data(), r_te.size()), 0.999, 0.05);
                 all_ok &= check_pass("Stage 3 MoE prefill row vs batch DP4A", compare_f32(b_te.data(), p_te.data(), b_te.size()), 0.999999, 1e-3);
+
+                std::vector<gpu::PrefillBucketTile> xmx_tiles;
+                gpu::MoeXmxPrepGroup prep;
+                int32_t xmx_offset = 0;
+                for (int e = 0; e < 4; ++e) {
+                    const auto * ep = d_ep + e * EXP_TOTAL_BYTES;
+                    for (int32_t t = 0; t < ms[e]; t += gpu::MOE_XMX_TOKENS) {
+                        xmx_tiles.push_back({ep, xmx_offset + t,
+                                             std::min(gpu::MOE_XMX_TOKENS, ms[e] - t)});
+                    }
+                    xmx_offset += ms[e];
+                    prep.weights[e] = ep;
+                    prep.tile_ends[e] = static_cast<int32_t>(xmx_tiles.size());
+                    ++prep.count;
+                }
+                auto * d_xmx_tiles = sycl::malloc_device<gpu::PrefillBucketTile>(xmx_tiles.size(), q);
+                q.memcpy(d_xmx_tiles, xmx_tiles.data(), xmx_tiles.size() * sizeof(gpu::PrefillBucketTile));
+                q.memset(d_texp_pf, 0, p_te.size() * sizeof(float));
+                q.memset(d_hidq, 0, tot_rows * (D_FF_EXP / 32) * sizeof(gpu::BlockQ8_1));
+                gpu::launch_moe_gate_up_xmx(q, d_xmx_tiles, xmx_tiles.size(), d_tl, d_xq, d_hidq);
+                gpu::launch_moe_pf_down<16, gpu::MOE_XMX_TOKENS>(
+                    q, d_xmx_tiles, xmx_tiles.size(), d_tl, d_sl, d_hidq, d_texp_pf);
+                std::vector<float> xmx_te(p_te.size());
+                q.memcpy(xmx_te.data(), d_texp_pf, xmx_te.size() * sizeof(float)).wait_and_throw();
+                all_ok &= check_pass("Stage 3 MoE XMX vs DP4A", compare_f32(p_te.data(), xmx_te.data(), p_te.size()),
+                                     0.9999, 1e-3);
+
+                std::vector<gpu::BlockQ8_1> reference_hidden(tot_rows * (D_FF_EXP / 32));
+                std::vector<gpu::BlockQ8_1> packed_hidden(reference_hidden.size());
+                const size_t hidden_bytes = reference_hidden.size() * sizeof(gpu::BlockQ8_1);
+                auto * packed_a = sycl::malloc_device<sycl::half>(xmx_tiles.size() * gpu::MOE_XMX_A_HALVES, q);
+                auto * packed_b = sycl::malloc_device<sycl::half>(prep.count * gpu::MOE_XMX_B_HALVES, q);
+                q.memcpy(reference_hidden.data(), d_hidq, hidden_bytes);
+                q.memset(d_hidq, 0, hidden_bytes);
+                gpu::launch_moe_xmx_pack_a(q, d_xmx_tiles, xmx_tiles.size(), d_tl, d_xq, packed_a);
+                gpu::launch_moe_xmx_pack_b(q, prep, packed_b);
+                gpu::launch_moe_gate_up_xmx<true>(q, d_xmx_tiles, xmx_tiles.size(), d_tl, d_xq, d_hidq,
+                                                 packed_a, packed_b, prep);
+                q.memcpy(packed_hidden.data(), d_hidq, hidden_bytes).wait_and_throw();
+                const bool packed_exact = std::memcmp(reference_hidden.data(), packed_hidden.data(), hidden_bytes) == 0;
+                std::printf("  [%s] Stage 3 MoE packed XMX vs fused XMX (bit-exact)\n", packed_exact ? "PASS" : "FAIL");
+                all_ok &= packed_exact;
+                sycl::free(packed_a, q); sycl::free(packed_b, q);
+                sycl::free(d_xmx_tiles, q);
                 sycl::free(d_t8, q); sycl::free(d_texp_pf, q);
             }
 
@@ -2291,6 +2755,12 @@ int main(int argc, char ** argv) {
                       q8_max_err <= 0.5 + 1e-6;
             if (c.has_inject) {
                 ok = ok && check_pass("  inject", compare_f32(inj_out.data(), g_inj.data(), HC_MULT), 0.999999, 1e-4);
+                gpu::hcnext::launch_hc_up_stream_mix_f32<GGMLType::Q6_K>(q, d_up, d_lo, d_xn, d_mixed, d_q8);
+                std::vector<float> updated(D_MODEL);
+                std::vector<gpu::BlockQ8_1> quantized(D_MODEL / 32);
+                q.memcpy(updated.data(), d_mixed, D_MODEL * sizeof(float));
+                q.memcpy(quantized.data(), d_q8, quantized.size() * sizeof(gpu::BlockQ8_1)).wait_and_throw();
+                ok &= updated == g_mixed && !std::memcmp(quantized.data(), g_q8.data(), quantized.size() * sizeof(gpu::BlockQ8_1));
             }
 
             std::printf("  q8 of mixed: max error %.3f steps (round-to-nearest allows 0.5)\n", q8_max_err);
@@ -2586,7 +3056,7 @@ int main(int argc, char ** argv) {
     // ---------------------------------------------------------------------------
     {
         std::printf("\n=== QSA GPU block selection vs the host rule (top-512 up to 256K, ties) ===\n");
-        const int32_t nvs[] = {513, 1000, 2048, 4096, 16384, 32768, 65536};
+        const int32_t nvs[] = {513, 1000, 2048, 4095, 4096, 4097, 5375, 8651, 16384, 16385, 32768, 65535, 65536};
         constexpr int32_t MAX_NV = 65536;
         float *    d_sc  = sycl::malloc_device<float>(MAX_NV, q);
         int32_t * d_blk = sycl::malloc_device<int32_t>(IDX_TOP_BLOCKS, q);
@@ -2731,13 +3201,15 @@ int main(int argc, char ** argv) {
         float * d_pml  = sycl::malloc_device<float>(static_cast<size_t>(PART_ROWS) * 2, q);
         int32_t * d_sel = sycl::malloc_device<int32_t>(gpu::QSA_SEL_MAX, q);
         int32_t * d_ns  = sycl::malloc_device<int32_t>(1, q);
-        int32_t * d_p   = sycl::malloc_device<int32_t>(1, q);
+        gpu::QsaKvSource source{};
+        source.k_stage = d_k;
+        source.v_stage = d_v;
         q.memcpy(d_k, h_k16.data(), h_k16.size() * sizeof(uint16_t));
         q.memcpy(d_v, h_v16.data(), h_v16.size() * sizeof(uint16_t));
         q.memcpy(d_q, h_q.data(), h_q.size() * sizeof(float));
         q.memcpy(d_gate, h_gate.data(), h_gate.size() * sizeof(float));
         q.wait_and_throw();
-        const int32_t n_sels[] = {1, 17, 2048, 2051};
+        const int32_t n_sels[] = {1, 17, 1023, 1024, 1025, 2048, 2051};
         std::vector<float> got(h_q.size()), ref;
         for (int32_t n_sel : n_sels) {
             // A scattered list: every third position, wrapped, so the gather is exercised.
@@ -2749,8 +3221,8 @@ int main(int argc, char ** argv) {
             for (int32_t i = 0; i < n_sel; ++i) sel[i] = (i * stride) % STAGE_ROWS;
             q.memcpy(d_sel, sel.data(), sel.size() * sizeof(int32_t));
             q.memcpy(d_ns, &n_sel, sizeof(int32_t));
-            gpu::launch_qsa_decode_attn_sel_t1(q, d_q, d_k, d_v, d_sel, d_ns, d_po, d_pml, 0, d_p);
-            gpu::launch_qsa_decode_attn_merge_t1<gpu::QSA_SPARSE_SPLITS>(q, d_po, d_pml, d_gate, d_out, nullptr);
+            gpu::launch_qsa_sparse_attn<1>(q, d_q, nullptr, source, d_sel, d_ns, d_po, d_pml);
+            gpu::launch_qsa_sparse_merge<1>(q, d_po, d_pml, d_gate, nullptr, d_out, nullptr);
             q.memcpy(got.data(), d_out, got.size() * sizeof(float));
             q.wait_and_throw();
             reference(sel, ref);
@@ -2761,7 +3233,7 @@ int main(int argc, char ** argv) {
         }
         sycl::free(d_k, q); sycl::free(d_v, q); sycl::free(d_q, q); sycl::free(d_gate, q);
         sycl::free(d_out, q); sycl::free(d_po, q); sycl::free(d_pml, q);
-        sycl::free(d_sel, q); sycl::free(d_ns, q); sycl::free(d_p, q);
+        sycl::free(d_sel, q); sycl::free(d_ns, q);
     }
 
     // ---------------------------------------------------------------------------
@@ -2838,6 +3310,20 @@ int main(int argc, char ** argv) {
             }
             std::printf("  %s QSA T=2 256K radix select tok=%d (n_sel=%d)\n", sel_ok ? "[ok]" : "[FAIL]", t, got_ns[t]);
             all_ok = all_ok && sel_ok;
+        }
+        q.memset(d_sel, 0xff, 2 * gpu::QSA_SEL_MAX * sizeof(int32_t));
+        q.memset(d_ns, 0, 2 * sizeof(int32_t));
+        gpu::launch_qsa_select_blocks_radix<0>(q, d_sc, MAX_NV, d_blk, d_sel, d_ns, pos_pair[0], nullptr, 2);
+        std::vector<int32_t> prefill_sel(got_sel.size());
+        int32_t prefill_ns[2] = {};
+        q.memcpy(prefill_sel.data(), d_sel, prefill_sel.size() * sizeof(int32_t));
+        q.memcpy(prefill_ns, d_ns, sizeof(prefill_ns)).wait_and_throw();
+        for (int token = 0; token < 2; ++token) {
+            const size_t offset = token * gpu::QSA_SEL_MAX;
+            const bool matched = prefill_ns[token] == got_ns[token] &&
+                std::equal(got_sel.begin() + offset, got_sel.begin() + offset + got_ns[token], prefill_sel.begin() + offset);
+            std::printf("  %s QSA prefill causal selection token=%d\n", matched ? "[ok]" : "[FAIL]", token);
+            all_ok &= matched;
         }
         sycl::free(d_iq, q); sycl::free(d_pk, q); sycl::free(d_sc, q);
         sycl::free(d_blk, q); sycl::free(d_sel, q); sycl::free(d_ns, q); sycl::free(d_pp, q);
@@ -2922,12 +3408,31 @@ int main(int argc, char ** argv) {
         kv.k_pages = d_kp; kv.v_pages = d_vp;
         kv.cur_n = 2; kv.cur_pos_dev = d_cpos;
         kv.cur_k0 = d_ck0; kv.cur_v0 = d_cv0; kv.cur_k1 = d_ck1; kv.cur_v1 = d_cv1;
-        gpu::launch_qsa_verify_attn_sel_t2(
+        gpu::launch_qsa_sparse_attn<2>(
             q, d_qt, d_qt + N_Q_HEADS * HEAD_DIM, kv, d_st, d_nt, d_pot, d_pmlt);
-        gpu::launch_qsa_verify_attn_merge_t2<gpu::QSA_SPARSE_SPLITS>(
-            q, d_pot, d_pmlt, d_gt, d_gt + N_Q_HEADS * HEAD_DIM, d_ot, nullptr);
-        std::vector<float> got_t2(h_q.size());
+        std::vector<float> got_t2(h_q.size()), ref_merge(h_q.size());
+        std::vector<gpu::BlockQ8_1> got_quant(h_q.size() / 32), ref_quant(got_quant.size());
+        auto * d_quant = sycl::malloc_device<gpu::BlockQ8_1>(got_quant.size(), q);
+        const size_t quant_bytes = got_quant.size() * sizeof(gpu::BlockQ8_1);
+        gpu::launch_qsa_sparse_merge<2>(
+            q, d_pot, d_pmlt, d_gt, d_gt + N_Q_HEADS * HEAD_DIM, d_ot, d_quant);
         q.memcpy(got_t2.data(), d_ot, got_t2.size() * sizeof(float)).wait_and_throw();
+        q.memcpy(got_quant.data(), d_quant, quant_bytes).wait_and_throw();
+        gpu::launch_qsa_verify_attn_merge_t2<gpu::QSA_SPARSE_SPLITS>(
+            q, d_pot, d_pmlt, d_gt, d_gt + N_Q_HEADS * HEAD_DIM, d_ot, d_quant);
+        q.memcpy(ref_merge.data(), d_ot, ref_merge.size() * sizeof(float)).wait_and_throw();
+        q.memcpy(ref_quant.data(), d_quant, quant_bytes).wait_and_throw();
+        sycl::free(d_quant, q);
+        const bool merge_ok = std::memcmp(got_t2.data(), ref_merge.data(), got_t2.size() * sizeof(float)) == 0 &&
+                              std::memcmp(got_quant.data(), ref_quant.data(), quant_bytes) == 0;
+        std::printf("  %s QSA sparse merge FP32 and Q8_1 bit equality\n", merge_ok ? "[ok]" : "[FAIL]");
+        all_ok &= merge_ok;
+        gpu::launch_qsa_sparse_attn<0, 16>(q, d_qt, nullptr, kv, d_st, d_nt, d_pot, d_pmlt, 2);
+        gpu::launch_qsa_sparse_merge<0, 16>(q, d_pot, d_pmlt, d_gt, nullptr, d_ot, nullptr, 2);
+        std::vector<float> prefill_out(h_q.size());
+        q.memcpy(prefill_out.data(), d_ot, prefill_out.size() * sizeof(float)).wait_and_throw();
+        all_ok &= check_pass("QSA batched prefill vs two-row verify",
+            compare_f32(got_t2.data(), prefill_out.data(), prefill_out.size()), 0.999999, 1e-4);
 
         auto get_kv_ref = [&](int32_t p, int32_t idx, bool is_k) -> float {
             uint16_t bits = 0;
@@ -2976,8 +3481,8 @@ int main(int argc, char ** argv) {
             refs_t2[t] = std::move(ref);
         }
 
-        // Production path: v3 split attention + v2 merge, without and with the host-page block
-        // cache. The cache is small (64 blocks = 16 sets) so sets overflow, ways get evicted and
+        // Check sparse attention without and with the host-page block
+        // cache. The cache is small (64 blocks = 8 sets) so sets overflow, ways get evicted and
         // part of the rows still come from the host pages; pass 2 reuses what pass 1 cached.
         {
             constexpr int32_t HC_BLOCKS = 64;
@@ -3012,7 +3517,7 @@ int main(int argc, char ** argv) {
                 q.memcpy(got.data(), d_ot, got.size() * sizeof(float)).wait_and_throw();
                 for (int t = 0; t < 2; ++t) {
                     char lbl[96];
-                    std::snprintf(lbl, sizeof(lbl), "QSA T=2 sparse attn v3 %s tok=%d",
+                    std::snprintf(lbl, sizeof(lbl), "QSA T=2 sparse attn %s tok=%d",
                                   pass == 0 ? "no cache" : pass == 1 ? "cache fill" : "cache reuse", t);
                     all_ok = all_ok && check_pass(lbl, compare_f32(refs_t2[t].data(), got.data() + static_cast<size_t>(t) * N_Q_HEADS * HEAD_DIM, refs_t2[t].size()), 0.999999, 1e-4);
                 }

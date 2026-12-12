@@ -29,6 +29,7 @@
 #include "gemv_fast2.hpp"
 #include <sycl/sycl.hpp>
 #include <cstdint>
+#include <type_traits>
 
 namespace qwen4::gpu { namespace fast {
 
@@ -93,6 +94,93 @@ struct Dec2Q8_0 {
     }
 };
 
+template<int Inputs, int Rows>
+struct PackedProjectionQ8 {
+    static constexpr int blocks = Inputs / Dec2Q8_0::KBLK;
+    static constexpr int parts = blocks / SGL;
+    static constexpr int words = Dec2Q8_0::BLK_BYTES / sizeof(uint32_t);
+    static constexpr int tile_words = SGL * words;
+    static_assert((Inputs == 4096 || Inputs == 2048) && SGL == 16 && words == 9);
+
+    static void layout(sycl::queue & queue, uint8_t * weights, bool pack) {
+        constexpr int threads = 128;
+        queue.submit([&](sycl::handler & handler) {
+            sycl::local_accessor<uint32_t, 1> scratch(tile_words, handler);
+            handler.parallel_for(sycl::nd_range<1>(Rows * parts * threads, threads),
+                [=](sycl::nd_item<1> item) {
+                    auto * tile = reinterpret_cast<uint32_t *>(weights) + item.get_group(0) * tile_words;
+                    const int thread = item.get_local_id(0);
+                    for (int index = thread; index < tile_words; index += threads) scratch[index] = tile[index];
+                    sycl::group_barrier(item.get_group());
+                    for (int index = thread; index < tile_words; index += threads) {
+                        const int block = index / words, word = index % words;
+                        const int packed = word == 0 ? 8 * SGL + block :
+                            ((word - 1) / 4 * SGL + block) * 4 + (word - 1) % 4;
+                        tile[pack ? packed : index] = scratch[pack ? index : packed];
+                    }
+                });
+        });
+    }
+
+    template<int Tokens = 2>
+    static void project(sycl::queue & queue, const uint8_t * weights, const BlockQ8_1 * input, float * out) {
+        static_assert(Tokens == 2 || Tokens == 4);
+        using Sums = sycl::vec<float, Tokens>;
+        constexpr int threads = 256;
+        static_assert(Rows * blocks % threads == 0 && threads % blocks == 0);
+        queue.submit([&](sycl::handler & handler) {
+            sycl::local_accessor<Sums, 1> partial(threads / SGL, handler);
+            handler.parallel_for(sycl::nd_range<1>(Rows * blocks, threads),
+                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SGL)]] {
+                    const auto subgroup = item.get_sub_group();
+                    const int lane = subgroup.get_local_linear_id();
+                    const int group = item.get_global_id(0) / SGL;
+                    const int row = group / parts, part = group % parts;
+                    const int local = item.get_local_id(0) / SGL;
+                    const auto * tile = weights + group * tile_words * sizeof(uint32_t);
+                    const auto * vectors = reinterpret_cast<const sycl::int4 *>(tile);
+                    const sycl::int4 data[] = {vectors[lane], vectors[SGL + lane]};
+                    const float scale = load_f16(rd32(tile + (8 * SGL + lane) * sizeof(uint32_t)), 0);
+                    Sums total;
+                    static_for<Tokens>([&](auto token) {
+                        constexpr int slot = decltype(token)::value;
+                        const auto & activation = input[slot * blocks + part * SGL + lane];
+                        const float factor = scale * activation.d;
+                        float dots[4];
+                        static_for<4>([&](auto quarter) {
+                            constexpr int pair = decltype(quarter)::value;
+                            const auto vec = *reinterpret_cast<const sycl::int2 *>(&activation.qs[2 * pair]);
+                            const auto packed = data[pair / 2];
+                            dots[pair] = static_cast<float>(dp4a_ss(packed[2 * (pair % 2)], vec.x(),
+                                dp4a_ss(packed[2 * (pair % 2) + 1], vec.y(), 0)));
+                        });
+                        const float product = sycl::fma(factor, dots[0], sycl::fma(factor, dots[1], 0.0f)) +
+                                              sycl::fma(factor, dots[2], sycl::fma(factor, dots[3], 0.0f));
+                        float sum = 0.0f;
+                        static_for<4>([&](auto block) {
+                            sum += sycl::select_from_group(subgroup, product, lane / 4 + 4 * decltype(block)::value);
+                        });
+                        total[slot] = sycl::reduce_over_group(subgroup, lane % 4 == 0 ? sum : 0.0f, sycl::plus<float>());
+                    });
+                    if (lane == 0) partial[local] = total;
+                    sycl::group_barrier(item.get_group());
+                    if (lane == 0 && part == 0) {
+                        Sums sum(0.0f);
+                        static_for<parts>([&](auto index) { sum += partial[local + decltype(index)::value]; });
+                        static_for<Tokens>([&](auto token) {
+                            constexpr int slot = decltype(token)::value;
+                            out[slot * Rows + row] = sum[slot];
+                        });
+                    }
+                });
+        });
+    }
+};
+
+static_assert(SSM_VAL_DIM == N_Q_HEADS * HEAD_DIM);
+using PackedOutputQ8 = PackedProjectionQ8<SSM_VAL_DIM, D_MODEL>;
+using PackedQkvQ8 = PackedProjectionQ8<D_MODEL, 2 * (N_Q_HEADS + N_KV_HEADS) * HEAD_DIM>;
+
 // ---- Q5_K: 176 B.  v[0..7] = qs (4 x uint2), v[8..9] = qh (1 x uint2),
 //      v[10..13] = [d|dmin][s0][s1][s2].  Lane q owns sub-block pair (2a, 2a+1).
 struct Dec2Q5_K {
@@ -153,6 +241,59 @@ struct Dec2Q5_K {
         out[0] = a0; out[1] = a1;
     }
 };
+
+struct GdnPackedQ5 : Dec2Q5_K {
+    static constexpr int blocks = D_MODEL / KBLK;
+    static constexpr int lanes = blocks * 4;
+    static constexpr int high_offset = blocks * 128;
+    static constexpr int header_offset = high_offset + blocks * 32;
+    static_assert(blocks == 8 && header_offset + 16 * blocks == BLK_BYTES * blocks);
+
+    static inline void load_row(const uint8_t * row, int block, int quarter, uint32_t * values) {
+        const int lane = block * 4 + quarter;
+        const auto * low = reinterpret_cast<const sycl::uint4 *>(row);
+        const sycl::uint4 first = low[lane], second = low[lanes + lane];
+        const auto high = reinterpret_cast<const sycl::uint2 *>(row + high_offset)[lane];
+        static_for<4>([&](auto index) {
+            constexpr int word = decltype(index)::value;
+            values[word] = first[word];
+            values[word + 4] = second[word];
+            values[word + 10] = rd32(row + header_offset + 16 * block + 4 * word);
+        });
+        values[8] = high.x();
+        values[9] = high.y();
+    }
+};
+
+inline void launch_gdn_q5_layout(sycl::queue & queue, uint8_t * weights, bool pack) {
+    constexpr int words = GdnPackedQ5::BLK_BYTES / sizeof(uint32_t);
+    constexpr int row_words = GdnPackedQ5::blocks * words;
+    constexpr int threads = 128;
+    queue.submit([&](sycl::handler & handler) {
+        sycl::local_accessor<uint32_t, 1> scratch(sycl::range<1>(row_words), handler);
+        handler.parallel_for(sycl::nd_range<1>(SSM_QKV_GATE_ROWS * threads, threads),
+            [=](sycl::nd_item<1> item) {
+                auto * row = reinterpret_cast<uint32_t *>(weights) + item.get_group(0) * row_words;
+                const int thread = item.get_local_id(0);
+                for (int index = thread; index < row_words; index += threads) scratch[index] = row[index];
+                sycl::group_barrier(item.get_group());
+                for (int index = thread; index < row_words; index += threads) {
+                    const int block = index / words, part = index % words;
+                    int packed;
+                    if (part < 4) {
+                        packed = GdnPackedQ5::header_offset / 4 + block * 4 + part;
+                    } else if (part < 12) {
+                        packed = GdnPackedQ5::high_offset / 4 + block * 8 + part - 4;
+                    } else {
+                        const int low = part - 12;
+                        const int lane = block * 4 + (low / 2) % 4;
+                        packed = ((low / 16) * GdnPackedQ5::lanes + lane) * 4 + 2 * ((low / 8) % 2) + low % 2;
+                    }
+                    row[pack ? packed : index] = scratch[pack ? index : packed];
+                }
+            });
+    });
+}
 
 // ---- Q6_K: 212 B.  v[0..7] = ql dwords, v[8..11] = qh dwords, v[12..15] =
 //      scales dwords, v[16] = d.  (The weight dwords stay scalar: a 212-byte
@@ -316,13 +457,26 @@ struct GemvT4 {
         });
 
         uint32_t v[GS][Dec::NLOAD];
-        static_for<GS>([&](auto sc) { constexpr int s = decltype(sc)::value; Dec::load(bp[s], q, v[s]); });
+        static_for<GS>([&](auto chunk) {
+            constexpr int index = decltype(chunk)::value;
+            if constexpr (std::is_same_v<Dec, GdnPackedQ5>) {
+                static_assert(NB == GdnPackedQ5::blocks && RPT == 1);
+                Dec::load_row(w + rowc * RB, bi[index], q, v[index]);
+            } else {
+                Dec::load(bp[index], q, v[index]);
+            }
+        });
 
         float acc[GS][4];
         static_for<GS>([&](auto sc) {
             constexpr int s = decltype(sc)::value;
             const BlockQ8_1 * xb = xq + (size_t)bi[s] * Dec::XBLK;
-            Dec::compute4(v[s], bp[s], q, xb, xb + XT, xb + 2 * XT, xb + 3 * XT, acc[s]);
+            if constexpr (std::is_same_v<Dec, Dec4Q6_K>) {
+                Dec::compute4(v[s], bp[s], q, xb, xb + XT, xb + 2 * XT, xb + 3 * XT, acc[s]);
+            } else {
+                Dec::compute2(v[s], bp[s], q, xb, xb + XT, acc[s]);
+                Dec::compute2(v[s], bp[s], q, xb + 2 * XT, xb + 3 * XT, acc[s] + 2);
+            }
         });
 
         static_for<4>([&](auto tc) {
@@ -456,7 +610,15 @@ struct GemvT2 {
 
         // ---- every weight load first (bytes in flight) ----
         uint32_t v[GS][Dec::NLOAD];
-        static_for<GS>([&](auto sc) { constexpr int s = decltype(sc)::value; Dec::load(bp[s], q, v[s]); });
+        static_for<GS>([&](auto sc) {
+            constexpr int slot = decltype(sc)::value;
+            if constexpr (std::is_same_v<Dec, GdnPackedQ5>) {
+                static_assert(NB == GdnPackedQ5::blocks && RPT == 1);
+                Dec::load_row(w + static_cast<size_t>(rowc) * RB, bi[slot], q, v[slot]);
+            } else {
+                Dec::load(bp[slot], q, v[slot]);
+            }
+        });
 
         // ---- then both tokens off the same registers ----
         float acc[GS][2];
@@ -539,15 +701,21 @@ inline void launch_gemv_t2(sycl::queue & q, const uint8_t * w, int32_t n_out,
 // ===================================================== fused qkvz + ba ======
 // Q5_K D_MODEL -> SSM_QKV_GATE_ROWS and Q8_0 D_MODEL -> 2*SSM_DT_RANK share
 // the same x, so one launch covers both (saves a ~4 us launch floor).
+template<bool Packed = false, int Tokens = 2>
 inline void launch_gdn_qkvz_ba_q8_t2_fast(sycl::queue & q, const uint8_t * qkvz_w, const uint8_t * ba_w,
                                           const BlockQ8_1 * x_q8,
-                                          float * qkvz_out /*2 x 12288*/, float * ba_out /*2 x 64*/) {
+                                          float * qkvz_out, float * ba_out) {
+    static_assert(Tokens == 2 || Tokens == 4);
     constexpr int WG = 64;
-    using KQ = GemvT2<typename FastDec2<GGMLType::Q5_K>::Dec, D_MODEL, GEMVT2_GS_Q5_K_2048, WG>;
-    using KB = GemvT2<typename FastDec2<GGMLType::Q8_0>::Dec, D_MODEL, GEMVT2_BA_GS, WG>;
+    using Decoder = std::conditional_t<Packed, GdnPackedQ5, typename FastDec2<GGMLType::Q5_K>::Dec>;
+    using BetaDecoder = typename FastDec2<GGMLType::Q8_0>::Dec;
+    using KQ = std::conditional_t<Tokens == 4, GemvT4<Decoder, D_MODEL, GEMVT2_GS_Q5_K_2048, WG>,
+                                  GemvT2<Decoder, D_MODEL, GEMVT2_GS_Q5_K_2048, WG>>;
+    using KB = std::conditional_t<Tokens == 4, GemvT4<BetaDecoder, D_MODEL, GEMVT2_BA_GS, WG>,
+                                  GemvT2<BetaDecoder, D_MODEL, GEMVT2_BA_GS, WG>>;
     constexpr int QKV_WGS = (SSM_QKV_GATE_ROWS + KQ::RWG - 1) / KQ::RWG;
     constexpr int BA_WGS  = (2 * SSM_DT_RANK + KB::RWG - 1) / KB::RWG;
-    constexpr int SLMSZ   = (KB::SLMSZ > KQ::SLMSZ ? KB::SLMSZ : KQ::SLMSZ) * 2;
+    constexpr int SLMSZ   = (KB::SLMSZ > KQ::SLMSZ ? KB::SLMSZ : KQ::SLMSZ) * Tokens;
     q.submit([&](sycl::handler & h) {
         sycl::local_accessor<float, 1> slm(sycl::range<1>(SLMSZ), h);
         h.parallel_for(sycl::nd_range<1>((size_t)(QKV_WGS + BA_WGS) * WG, WG),
@@ -601,12 +769,13 @@ inline void launch_matmul_q8_1_t2_fast(sycl::queue & q, const uint8_t * w, int32
 // issued in groups of UNROLL instead of one dependent load at a time.
 inline void launch_matmul_bf16_t2_fast(sycl::queue & q, const uint8_t * w, int32_t n_in, int32_t n_out,
                                        const float * x /*2 rows, stride n_in*/,
-                                       float * y /*2 rows, stride n_out*/) {
+                                       float * y /*2 rows, stride n_out*/,
+                                       const uint8_t * extra_w = nullptr, int32_t extra_rows = 0, float * extra_y = nullptr) {
     constexpr int WG = GEMVT2_WG;
     constexpr int U  = GEMVT2_BF16_UNROLL;
     constexpr int RWG = WG / SGL;
     const int32_t n4 = n_in / 4;
-    const size_t n_wg = ((size_t)n_out + RWG - 1) / RWG;
+    const size_t n_wg = ((size_t)n_out + extra_rows + RWG - 1) / RWG;
     const float * x0 = x;
     const float * x1 = x + n_in;
     q.parallel_for(sycl::nd_range<1>(n_wg * WG, WG),
@@ -614,9 +783,12 @@ inline void launch_matmul_bf16_t2_fast(sycl::queue & q, const uint8_t * w, int32
             auto sg = it.get_sub_group();
             const int sg_in_wg = (int)it.get_local_id(0) >> 4;
             const int lid = (int)sg.get_local_id()[0];
-            const int row = (int)it.get_group(0) * RWG + sg_in_wg;
-            if (row >= n_out) return;
-            const sycl::uint2 * wb = reinterpret_cast<const sycl::uint2 *>(w + (size_t)row * (size_t)n_in * 2);
+            const int global_row = (int)it.get_group(0) * RWG + sg_in_wg;
+            if (global_row >= n_out + extra_rows) return;
+            const bool extra = global_row >= n_out;
+            const int row = extra ? global_row - n_out : global_row;
+            const sycl::uint2 * wb = reinterpret_cast<const sycl::uint2 *>(
+                (extra ? extra_w : w) + (size_t)row * (size_t)n_in * 2);
             float a0 = 0.0f, a1 = 0.0f;
             int v = lid;
             for (; v + SGL * (U - 1) < n4; v += SGL * U) {
@@ -651,8 +823,9 @@ inline void launch_matmul_bf16_t2_fast(sycl::queue & q, const uint8_t * w, int32
             const float s0 = sycl::reduce_over_group(sg, a0, sycl::plus<float>());
             const float s1 = sycl::reduce_over_group(sg, a1, sycl::plus<float>());
             if (lid == 0) {
-                y[row] = s0;
-                y[(size_t)n_out + row] = s1;
+                float * dst = extra ? extra_y : y;
+                dst[row] = s0;
+                dst[(extra ? extra_rows : n_out) + row] = s1;
             }
         });
 }

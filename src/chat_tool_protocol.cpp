@@ -30,12 +30,12 @@ const json * find_function(const json & definitions, std::string_view name) {
 }
 
 std::optional<ChatToolCall> parse_json_call(std::string_view text, const json & definitions) {
-    const auto object = json::parse(text, nullptr, false);
+    const auto object = nlohmann::ordered_json::parse(text, nullptr, false);
     if (!object.is_object() || !object.contains("name") || !object["name"].is_string() ||
         !object.contains("arguments")) return std::nullopt;
     ChatToolCall call{object["name"].get<std::string>(), object["arguments"]};
     if (call.arguments.is_string()) {
-        call.arguments = json::parse(call.arguments.get_ref<const std::string &>(), nullptr, false);
+        call.arguments = nlohmann::ordered_json::parse(call.arguments.get_ref<const std::string &>(), nullptr, false);
     }
     if (!call.arguments.is_object() || !find_function(definitions, call.name)) return std::nullopt;
     return call;

@@ -20,9 +20,7 @@ struct ServeOptions {
     std::string model_path;
     std::string device = "auto";
     int32_t max_ctx = DEFAULT_MAX_CTX;
-    // Prefill chunk. 2048 against 512: ~1.5x prefill speed for ~420 MB more scratch (258 fewer
-    // expert cache slots); single-stream decode speed measured the same at 21K context.
-    int32_t batch = 2048;
+    int32_t batch = 512;
     int32_t threads = 0;
     int32_t qsa_ctx = DEFAULT_QSA_CTX;
     size_t vram_cache_mb = 4480;
@@ -37,11 +35,6 @@ struct ChatPrompt {
 
 struct GenerateOptions {
     int32_t max_tokens = 0;
-    double temperature = 1.0;
-    double top_p = 1.0;
-    double frequency_penalty = 0.0;
-    double presence_penalty = 0.0;
-    std::optional<uint64_t> seed;
     bool cache_prompt = true;
 };
 

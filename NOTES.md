@@ -1,18 +1,53 @@
 # Qwen4-35B-A3B on Intel Arc A750
 
-See [README.md](README.md#measured-performance) for the benchmark hardware.
+See [README.md](README.md#本机实测) for the benchmark hardware.
 See [README.md](README.md) for toolchain setup, model-path configuration and clean builds.
 The commands below assume `QWEN4_MODEL_PATH` points to the first model shard.
 
+- [Current single-stream configuration](#current-single-stream-configuration)
 - [20K–67K Agent decode and cross-turn prefill reuse](#cross-turn-prefill-reuse-and-long-context-agent-decode)
 - [Long-context MTP and KV memory at 256K](#long-context-mtp)
 - [HTTP inference](#http-inference) and [systemd service](#boot-service-and-dashboard)
 - [Earlier Arc A750 experiments](#earlier-arc-a750-experiments)
 
+## Current single-stream configuration
+
+The HTTP server defaults to a 512-token prefill batch. Larger batches put
+more work on XMX but leave less VRAM for experts during decode. Dense
+projections consider XMX from 256 rows on sufficiently large grids. The
+MoE scheduler can also run XMX on large expert buckets. Set
+`QWEN4_MOE_XMX=0` to disable that path or `QWEN4_NO_XMX=1` to disable
+XMX prefill. The default sparse verifier uses packed DP4A projections.
+When the Level Zero headers and loader are available at build time, the
+backend can use an asynchronous copy queue for expert promotions.
+
+- `QWEN4_MTP_SHORTLIST=2` scores the draft vocabulary using signs and row
+  scales, then recomputes 7,760 selected logits from the Q6_K weights.
+  Leave it unset to use the full draft head. The trunk always scores all
+  248,320 tokens and uses eight routed experts.
+- `QWEN4_MTP_ADAPT_MARGIN=8` enables adaptive HTTP verification. The first
+  proposal's logit lead over the best winner from another vocabulary chunk
+  determines whether to draft two more tokens. A window of four positions
+  includes one confirmed token and three proposals. On a mismatch the
+  engine restores recurrent, convolution, PLE and indexer state at the
+  accepted prefix. The setting is optional and requires GPU graphs, packed
+  projections, sparse attention and room in the device KV window. Set
+  `QWEN4_MTP_REPORT=1` to log window counts. A zero margin forces wide
+  windows where possible. With no margin the verifier always uses pairs.
+- `QWEN4_PROMO_K=3` is the current default for moving a repeatedly used
+  expert into VRAM. Use `QWEN4_PROMO_K=0` for the earlier adaptive policy.
+- `QWEN4_QSA_HCACHE_BLOCKS=1024` enables the optional GPU cache for
+  selected blocks from pinned host pages. Use a power of two of at least
+  32, no larger than the context size in four-token blocks. The cache is
+  off by default. It competes with the expert cache for VRAM.
+
+The historical measurements below describe the configurations in use at
+the time of each experiment. They include older defaults and sampling runs.
+
 ## Long-context MTP
 
 ```sh
-./build_sycl/qwen4_engine --device gpu --mtp --max-ctx 262144 \
+./build/sycl/qwen4_engine --device gpu --mtp --max-ctx 262144 \
   --prompt-file prompt.txt --n-predict 128
 ```
 
@@ -21,8 +56,8 @@ the requested generation together.
 
 The GPU draft and two-token verification switch to sparse QSA when the sequence fills
 513 indexer blocks or outgrows its VRAM KV window. The selector ranks each query's
-complete blocks independently and keeps the causal tail. The default trunk window holds
-24,576 rows per QSA layer in VRAM, and the draft holds up to 4,096. Later rows live in
+complete blocks independently and keeps the causal tail. Each trunk QSA layer and
+the draft hold up to 24,576 rows in VRAM by default. Later rows live in
 page-locked host memory. The verification graph reads the two current rows from device memory and
 publishes them to the host cache after the step. On rejection the verifier restores the
 recurrent state after the first token and truncates the valid KV prefix. Replaying the
@@ -38,8 +73,8 @@ history. Sparse decode graphs are recorded on first use and reused by later
 requests in the same process.
 
 At 262,144 tokens, the trunk and draft FP16 KV total 5.5 GiB. With the default window,
-488 MiB of KV live in VRAM and about 5.02 GiB live in pinned host pages. The pageable
-host KV copy brings the host KV payload to about 10.52 GiB. The pooled indexer keys
+528 MiB of KV live in VRAM and about 4.98 GiB live in pinned host pages. The pageable
+host KV copy brings the host KV payload to about 10.48 GiB. The pooled indexer keys
 account for another 176 MiB in VRAM.
 
 With the earlier 8,192-row trunk window on Arc A750, a repeated 262,112-token input
@@ -60,11 +95,10 @@ exactly, with relative attention errors below 8e-7.
 ## HTTP inference
 
 Build the `qwen4_server` target with the same CMake configuration as `qwen4_engine`.
-On the shared Arc test host, run the server through the GPU queue.
 
 ```sh
-cmake --build build_sycl --target qwen4_server --parallel
-./build_sycl/qwen4_server --device gpu
+cmake --build build/sycl --target qwen4_server --parallel
+QWEN4_MTP_SHORTLIST=2 ./build/sycl/qwen4_server --device gpu
 ```
 
 The default base URL is `http://127.0.0.1:8000/v1` and the model ID is
@@ -92,9 +126,13 @@ request builds a new prefix.
 `usage.prompt_tokens_details.cached_tokens` reports reuse. `cache_prompt: false`
 forces a fresh prefill.
 
-The chat endpoint uses greedy decoding with MTP enabled. It ignores
-`temperature`, `top_p`, `seed`, `presence_penalty`, and `frequency_penalty`.
-The endpoint accepts `stop` and `max_completion_tokens` (or `max_tokens`). Set
+The chat endpoint uses greedy decoding with MTP enabled. It validates
+`temperature`, `top_p`, `seed`, `presence_penalty`, and `frequency_penalty`
+for compatibility and ignores their values. Tool-call argument order is
+preserved when the client replays the generated argument string, allowing
+the next turn to reuse the generated prefix. The endpoint accepts `stop`
+and `max_completion_tokens` (or `max_tokens`). The output budget defaults
+to 512 tokens when omitted and is capped at the remaining context. Set
 `reasoning_effort` to `low`, `high`, or `xhigh` to receive `reasoning_content`.
 The endpoint serves text chat with one choice per request. Pass OpenAI-style
 function definitions in `tools` and select tools with `tool_choice`. On a
@@ -110,7 +148,9 @@ The HTTP smoke test uses the real model on loopback.
 
 ```sh
 python3 tests/test_server.py build/qwen4_server --device cpu
-python3 tests/test_server.py build_sycl/qwen4_server --device gpu --long --vram-cache-mb 0
+python3 tests/test_server.py build/sycl/qwen4_server --device gpu --long --vram-cache-mb 0
+QWEN4_MTP_SHORTLIST=2 python3 tests/test_server.py build/sycl/qwen4_server \
+  --device gpu --adaptive --vram-cache-mb 0
 ```
 
 With fixed expert placement, the GPU test reused 2,819 tokens from a sparse prefix
@@ -125,8 +165,8 @@ Install the SYCL build and the system service template, then enable an instance
 for the account that owns the model and has access to the render device.
 
 ```sh
-cmake --build build_sycl --target qwen4_server --parallel
-sudo cmake --install build_sycl
+cmake --build build/sycl --target qwen4_server --parallel
+sudo cmake --install build/sycl
 sudo install -m 0644 deploy/qwen4@.service /etc/systemd/system/
 sudo install -d /etc/qwen4
 sudoedit "/etc/qwen4/$USER.env"
@@ -514,7 +554,8 @@ k down or up by one. The value appears as `k=` on the `PROMODBG` line.
 Selected KV rows beyond the 24,576-row VRAM stage are read from pinned host pages over
 PCIe. At 66K, about 60% of the selected rows are there, costing about 2.1 ms per cycle.
 Each sparse layer now keeps a 1,024-block VRAM cache of host blocks (four rows per
-block). The cache is 4-way set associative, with set = block & 255, and evicts the way
+block). The released cache is 8-way set associative, with set = block & 127 for
+1,024 blocks, and evicts the way
 wanted least recently. Before attention, `launch_qsa_host_cache_fill` gathers the
 selected blocks that lie wholly below the first query row. It keeps the wanted ways,
 copies new blocks into victims, and publishes each tag only after its copy is complete.
@@ -522,8 +563,8 @@ Steps reselect most of the same blocks, so only new blocks cross PCIe. The GPU d
 layer has its own cache of the same size, cleared on every draft synchronization. The
 trunk cache is cleared on device reset and prefix restore.
 
-`QWEN4_QSA_HCACHE_BLOCKS` sets the size (a power of two of at least 16; other values
-disable it). `QWEN4_QSA_HCACHE_OFF=1` keeps the allocation but reads the host pages,
+`QWEN4_QSA_HCACHE_BLOCKS` sets the size. `QWEN4_QSA_HCACHE_OFF=1` keeps the
+allocation but reads the host pages,
 which gives identical text for A/B timing. The caches add 54 MiB of engine-reported GPU
 memory (7,524 to 7,578 MiB) and reduce the trunk expert cache from 2,754 to 2,733
 slots. 2,048 blocks was only slightly faster. At 66K with identical text, the trunk
@@ -562,7 +603,7 @@ identical text, greedy and sampled decode were 10.5–18.6% faster.
 
 Prompt processing on a 21,132-token Agent prompt went from about 193 tok/s (batch 512,
 110 s) to 593 tok/s (batch 2048, 35.7 s, MTP draft included); 32,687 tokens run at 592
-tok/s. The server's default chunk (`--n-batch`) is now 2048: against 512 it costs about
+tok/s. That build used `--n-batch 2048` by default. Against 512 it cost about
 420 MB of scratch (2,721 to 2,463 expert slots, hit rate 77.8% to 74.7% after the 21K
 prompt), but decode measured the same (62.9 and 63.5 tok/s) and prefill is about 1.5x
 faster. Changes, in the order they were measured (6,144 tokens, batch 2048 unless noted):
